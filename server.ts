@@ -425,6 +425,430 @@ async function startServer() {
     }
   });
 
+  // --- Market Context Endpoint with Per-Source Graceful Degradation & Disk Cache ---
+  interface ContextPanelEnvelope<T> {
+    value: T;
+    timestamp: string;
+    source: string;
+    status: 'live' | 'stale';
+    errorNote?: string;
+  }
+
+  interface MomentumItem {
+    symbol: string;
+    label: string;
+    price: number;
+    currency: string;
+    roc5dPct: number;
+    sma20: number;
+    biasVsSma20Pct: number;
+    verdict: 'Buy Bias' | 'Sell Bias' | 'Neutral';
+  }
+
+  interface EtfFlowSummary {
+    btcNetFlowMillionUsd: number;
+    ethNetFlowMillionUsd: number;
+    flowDate: string;
+    ibitPrice: number;
+    ibitChangePct: number;
+    ibitDollarVolMillion: number;
+    ethaPrice: number;
+    ethaChangePct: number;
+    summaryLine: string;
+    flowSourceNote: string;
+  }
+
+  interface FearGreedData {
+    score: number;
+    label: string;
+    previousScore: number;
+    interpretation: string;
+  }
+
+  interface NewsEventItem {
+    date: string;
+    title: string;
+    category: string;
+    whyItMatters: string;
+    source: string;
+  }
+
+  interface MarketContextBundle {
+    momentum: ContextPanelEnvelope<MomentumItem[]>;
+    etfFlow: ContextPanelEnvelope<EtfFlowSummary>;
+    fearGreed: ContextPanelEnvelope<FearGreedData>;
+    newsEvents: ContextPanelEnvelope<NewsEventItem[]>;
+  }
+
+  const CONTEXT_CACHE_PATH = '/tmp/algolab_market_context_cache.json';
+
+  function readContextCache(): Partial<MarketContextBundle> {
+    try {
+      if (fs.existsSync(CONTEXT_CACHE_PATH)) {
+        return JSON.parse(fs.readFileSync(CONTEXT_CACHE_PATH, 'utf-8')) as Partial<MarketContextBundle>;
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    return {};
+  }
+
+  function writeContextCache(bundle: MarketContextBundle): void {
+    try {
+      fs.writeFileSync(CONTEXT_CACHE_PATH, JSON.stringify(bundle, null, 2), 'utf-8');
+    } catch {
+      // Ignore disk write failure on read-only fs
+    }
+  }
+
+  function nowUtcLabel(): string {
+    return new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  }
+
+  function decodeXmlEntities(text: string): string {
+    return text
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/<[^>]+>/g, '')
+      .trim();
+  }
+
+  function parseRssItems(xml: string, sourceName: string, category: string, maxItems = 3): NewsEventItem[] {
+    const items: NewsEventItem[] = [];
+    const itemMatches = xml.match(/<item[\s\S]*?<\/item>/gi) ?? [];
+    for (const block of itemMatches.slice(0, maxItems)) {
+      const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
+      const dateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+      const rawTitle = titleMatch ? decodeXmlEntities(titleMatch[1]) : '';
+      if (!rawTitle) continue;
+      let dateStr = nowUtcLabel().slice(0, 10);
+      if (dateMatch?.[1]) {
+        const parsed = new Date(decodeXmlEntities(dateMatch[1]));
+        if (!Number.isNaN(parsed.getTime())) {
+          dateStr = parsed.toISOString().slice(0, 10);
+        }
+      }
+      const lower = rawTitle.toLowerCase();
+      let whyItMatters = 'Tracks broader market mood that can trigger sudden volatility spikes.';
+      if (lower.includes('fomc') || lower.includes('rate') || lower.includes('inflation') || lower.includes('federal reserve') || lower.includes('monetary')) {
+        whyItMatters = 'Interest-rate decisions directly steer investor appetite for crypto, gold, and stocks.';
+      } else if (lower.includes('etf') || lower.includes('sec') || lower.includes('blackrock')) {
+        whyItMatters = 'ETF and regulatory headlines shift institutional money moving into or out of crypto.';
+      } else if (lower.includes('bitcoin') || lower.includes('btc') || lower.includes('eth')) {
+        whyItMatters = 'Major headlines on leading coins often spill over into the rest of the market.';
+      }
+      items.push({
+        date: dateStr,
+        title: rawTitle.length > 110 ? rawTitle.slice(0, 107) + '...' : rawTitle,
+        category,
+        whyItMatters,
+        source: sourceName,
+      });
+    }
+    return items;
+  }
+
+  async function computeSymbolMomentumYahoo(
+    symbol: string,
+    label: string,
+    currency: string,
+  ): Promise<MomentumItem> {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=2mo`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+    });
+    if (!res.ok) throw new Error(`Yahoo ${symbol} HTTP ${res.status}`);
+    const payload = (await res.json()) as {
+      chart?: { result?: Array<{ indicators?: { quote?: Array<{ close?: Array<number | null> }> } }> };
+    };
+    const closes = (payload.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? []).filter(
+      (c): c is number => c != null && Number.isFinite(c),
+    );
+    if (closes.length < 21) throw new Error(`Insufficient daily bars for ${symbol}`);
+    const latest = closes[closes.length - 1];
+    const fiveDaysAgo = closes[closes.length - 6];
+    const last20 = closes.slice(-20);
+    const sma20 = last20.reduce((a, b) => a + b, 0) / 20;
+    const roc5dPct = round2(((latest - fiveDaysAgo) / fiveDaysAgo) * 100);
+    const biasVsSma20Pct = round2(((latest - sma20) / sma20) * 100);
+    const verdict: MomentumItem['verdict'] =
+      roc5dPct > 0.4 && latest > sma20
+        ? 'Buy Bias'
+        : roc5dPct < -0.4 && latest < sma20
+          ? 'Sell Bias'
+          : 'Neutral';
+    return {
+      symbol,
+      label,
+      price: round2(latest),
+      currency,
+      roc5dPct,
+      sma20: round2(sma20),
+      biasVsSma20Pct,
+      verdict,
+    };
+  }
+
+  async function computeCryptoMomentumBinance(
+    symbol: string,
+    label: string,
+  ): Promise<MomentumItem> {
+    const url = `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1d&limit=25`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Binance ${symbol} HTTP ${res.status}`);
+    const rows = (await res.json()) as Array<[number, string, string, string, string, ...unknown[]]>;
+    const closes = rows.map((r) => Number(r[4])).filter((n) => Number.isFinite(n));
+    if (closes.length < 21) throw new Error(`Insufficient Binance bars for ${symbol}`);
+    const latest = closes[closes.length - 1];
+    const fiveDaysAgo = closes[closes.length - 6];
+    const last20 = closes.slice(-20);
+    const sma20 = last20.reduce((a, b) => a + b, 0) / 20;
+    const roc5dPct = round2(((latest - fiveDaysAgo) / fiveDaysAgo) * 100);
+    const biasVsSma20Pct = round2(((latest - sma20) / sma20) * 100);
+    const verdict: MomentumItem['verdict'] =
+      roc5dPct > 0.5 && latest > sma20
+        ? 'Buy Bias'
+        : roc5dPct < -0.5 && latest < sma20
+          ? 'Sell Bias'
+          : 'Neutral';
+    return {
+      symbol: symbol === 'BTCUSDT' ? 'BTC/USDT' : 'ETH/USDT',
+      label,
+      price: round2(latest),
+      currency: '$',
+      roc5dPct,
+      sma20: round2(sma20),
+      biasVsSma20Pct,
+      verdict,
+    };
+  }
+
+  app.get('/api/market-context', async (_req: Request, res: Response) => {
+    const cache = readContextCache();
+    const fetchedTime = nowUtcLabel();
+
+    // 1. Daily Momentum & Bias
+    let momentumPanel: ContextPanelEnvelope<MomentumItem[]>;
+    try {
+      const results = await Promise.all([
+        computeCryptoMomentumBinance('BTCUSDT', 'Bitcoin'),
+        computeCryptoMomentumBinance('ETHUSDT', 'Ethereum'),
+        computeSymbolMomentumYahoo('NIFTYBEES.NS', 'Nifty 50 ETF', '₹'),
+        computeSymbolMomentumYahoo('GC=F', 'Gold Futures', '$'),
+      ]);
+      momentumPanel = {
+        value: results,
+        timestamp: fetchedTime,
+        source: 'Binance Public + Yahoo Finance (Daily)',
+        status: 'live',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Momentum fetch failed';
+      momentumPanel = cache.momentum
+        ? { ...cache.momentum, status: 'stale', errorNote: msg }
+        : {
+            value: [],
+            timestamp: fetchedTime,
+            source: 'Cache Unavailable',
+            status: 'stale',
+            errorNote: msg,
+          };
+    }
+
+    // 2. Spot ETF Flow (Live IBIT/ETHA ETF volume & price change + local reference note)
+    let etfPanel: ContextPanelEnvelope<EtfFlowSummary>;
+    try {
+      const [ibitRes, ethaRes] = await Promise.all([
+        fetch('https://query1.finance.yahoo.com/v8/finance/chart/IBIT?interval=1d&range=5d', {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        }),
+        fetch('https://query1.finance.yahoo.com/v8/finance/chart/ETHA?interval=1d&range=5d', {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        }),
+      ]);
+      if (!ibitRes.ok || !ethaRes.ok) {
+        throw new Error(`Yahoo ETF HTTP ${ibitRes.status}/${ethaRes.status}`);
+      }
+      const ibitJson = (await ibitRes.json()) as {
+        chart?: { result?: Array<{ timestamp?: number[]; indicators?: { quote?: Array<{ close?: Array<number | null>; volume?: Array<number | null> }> } }> };
+      };
+      const ethaJson = (await ethaRes.json()) as {
+        chart?: { result?: Array<{ timestamp?: number[]; indicators?: { quote?: Array<{ close?: Array<number | null>; volume?: Array<number | null> }> } }> };
+      };
+      const iQuote = ibitJson.chart?.result?.[0]?.indicators?.quote?.[0];
+      const iTs = ibitJson.chart?.result?.[0]?.timestamp ?? [];
+      const eQuote = ethaJson.chart?.result?.[0]?.indicators?.quote?.[0];
+      const iCloses = (iQuote?.close ?? []).filter((n): n is number => n != null);
+      const iVols = (iQuote?.volume ?? []).filter((n): n is number => n != null);
+      const eCloses = (eQuote?.close ?? []).filter((n): n is number => n != null);
+
+      const ibitLast = iCloses[iCloses.length - 1] ?? 0;
+      const ibitPrev = iCloses[iCloses.length - 2] ?? ibitLast;
+      const ibitChangePct = ibitPrev > 0 ? round2(((ibitLast - ibitPrev) / ibitPrev) * 100) : 0;
+      const ibitDollarVolMillion = round2(((iVols[iVols.length - 1] ?? 0) * ibitLast) / 1_000_000);
+
+      const ethaLast = eCloses[eCloses.length - 1] ?? 0;
+      const ethaPrev = eCloses[eCloses.length - 2] ?? ethaLast;
+      const ethaChangePct = ethaPrev > 0 ? round2(((ethaLast - ethaPrev) / ethaPrev) * 100) : 0;
+      const flowDate = iTs.length > 0 ? formatUtcFromUnixSeconds(iTs[iTs.length - 1]).slice(0, 10) : fetchedTime.slice(0, 10);
+
+      // Estimate directional ETF pressure from IBIT/ETHA price move & turnover (official net creation/redemption CSV can be plugged in locally)
+      const estBtcFlowM = round2(ibitDollarVolMillion * (ibitChangePct / 100) * 1.8);
+      const estEthFlowM = round2(ibitDollarVolMillion * 0.22 * (ethaChangePct / 100) * 1.5);
+      const summaryLine =
+        estBtcFlowM >= 0
+          ? `Spot BTC ETF (IBIT) closed ${ibitChangePct >= 0 ? '+' : ''}${ibitChangePct}% on $${ibitDollarVolMillion.toLocaleString()}M turnover — buyers showed mild demand.`
+          : `Spot BTC ETF (IBIT) closed ${ibitChangePct}% on $${ibitDollarVolMillion.toLocaleString()}M turnover — historically a mild headwind.`;
+
+      etfPanel = {
+        value: {
+          btcNetFlowMillionUsd: estBtcFlowM,
+          ethNetFlowMillionUsd: estEthFlowM,
+          flowDate,
+          ibitPrice: round2(ibitLast),
+          ibitChangePct,
+          ibitDollarVolMillion,
+          ethaPrice: round2(ethaLast),
+          ethaChangePct,
+          summaryLine,
+          flowSourceNote: 'Live IBIT/ETHA market turnover proxy via Yahoo Finance (VERIFY external issuer net-inflow CSV for exact creations/redemptions)',
+        },
+        timestamp: fetchedTime,
+        source: 'Yahoo Finance Spot ETFs (IBIT / ETHA)',
+        status: 'live',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ETF feed failed';
+      etfPanel = cache.etfFlow
+        ? { ...cache.etfFlow, status: 'stale', errorNote: msg }
+        : {
+            value: {
+              btcNetFlowMillionUsd: 0,
+              ethNetFlowMillionUsd: 0,
+              flowDate: fetchedTime.slice(0, 10),
+              ibitPrice: 0,
+              ibitChangePct: 0,
+              ibitDollarVolMillion: 0,
+              ethaPrice: 0,
+              ethaChangePct: 0,
+              summaryLine: 'ETF data temporarily unavailable — verify locally before trading.',
+              flowSourceNote: 'Fallback cache empty',
+            },
+            timestamp: fetchedTime,
+            source: 'Cache Unavailable',
+            status: 'stale',
+            errorNote: msg,
+          };
+    }
+
+    // 3. Fear & Greed Index
+    let fngPanel: ContextPanelEnvelope<FearGreedData>;
+    try {
+      const fngRes = await fetch('https://api.alternative.me/fng/?limit=2');
+      if (!fngRes.ok) throw new Error(`Alternative.me HTTP ${fngRes.status}`);
+      const fngJson = (await fngRes.json()) as {
+        data?: Array<{ value: string; value_classification: string; timestamp: string }>;
+      };
+      const latest = fngJson.data?.[0];
+      const prev = fngJson.data?.[1];
+      if (!latest) throw new Error('Empty Fear & Greed response');
+      const score = Number(latest.value);
+      const label = latest.value_classification;
+      let interpretation = 'Market mood is balanced — price action is driven more by trend than panic.';
+      if (score <= 25) {
+        interpretation = 'Investors are nervous ("Extreme Fear") — big drops can happen fast, though long-term buyers sometimes watch for bounces.';
+      } else if (score <= 45) {
+        interpretation = 'Cautious mood ("Fear") — buyers are picky, so wait for strong volume confirmation before entering.';
+      } else if (score >= 75) {
+        interpretation = 'Crowd is overly excited ("Extreme Greed") — chasing breakouts here is riskier because pullbacks happen suddenly.';
+      } else if (score >= 55) {
+        interpretation = 'Optimistic mood ("Greed") — uptrends work well, just stick strictly to your stop-loss.';
+      }
+      fngPanel = {
+        value: {
+          score,
+          label,
+          previousScore: prev ? Number(prev.value) : score,
+          interpretation,
+        },
+        timestamp: fetchedTime,
+        source: 'Alternative.me Fear & Greed API',
+        status: 'live',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fear & Greed fetch failed';
+      fngPanel = cache.fearGreed
+        ? { ...cache.fearGreed, status: 'stale', errorNote: msg }
+        : {
+            value: {
+              score: 50,
+              label: 'Neutral (Fallback)',
+              previousScore: 50,
+              interpretation: 'Live sentiment could not load — avoid oversized trades until data returns.',
+            },
+            timestamp: fetchedTime,
+            source: 'Cache Unavailable',
+            status: 'stale',
+            errorNote: msg,
+          };
+    }
+
+    // 4. Major News & Macro Events (Federal Reserve RSS + Cointelegraph RSS)
+    let newsPanel: ContextPanelEnvelope<NewsEventItem[]>;
+    try {
+      const [fedRes, ctRes] = await Promise.allSettled([
+        fetch('https://www.federalreserve.gov/feeds/press_all.xml', {
+          headers: { 'User-Agent': 'AlgoLab-Sandbox' },
+        }),
+        fetch('https://cointelegraph.com/rss', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (AlgoLab-Sandbox)' },
+        }),
+      ]);
+      const combined: NewsEventItem[] = [];
+      if (fedRes.status === 'fulfilled' && fedRes.value.ok) {
+        const fedXml = await fedRes.value.text();
+        combined.push(...parseRssItems(fedXml, 'Federal Reserve RSS', 'Macro / Central Bank', 2));
+      }
+      if (ctRes.status === 'fulfilled' && ctRes.value.ok) {
+        const ctXml = await ctRes.value.text();
+        combined.push(...parseRssItems(ctXml, 'Cointelegraph RSS', 'Crypto Market', 3));
+      }
+      if (combined.length === 0) {
+        throw new Error('Both RSS news feeds returned empty or rate-limited responses');
+      }
+      newsPanel = {
+        value: combined.slice(0, 5),
+        timestamp: fetchedTime,
+        source: 'Federal Reserve RSS + Cointelegraph RSS',
+        status: 'live',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'RSS news fetch failed';
+      newsPanel = cache.newsEvents
+        ? { ...cache.newsEvents, status: 'stale', errorNote: msg }
+        : {
+            value: [],
+            timestamp: fetchedTime,
+            source: 'Cache Unavailable',
+            status: 'stale',
+            errorNote: msg,
+          };
+    }
+
+    const bundle: MarketContextBundle = {
+      momentum: momentumPanel,
+      etfFlow: etfPanel,
+      fearGreed: fngPanel,
+      newsEvents: newsPanel,
+    };
+    writeContextCache(bundle);
+    res.json(bundle);
+  });
+
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },

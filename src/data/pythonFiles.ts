@@ -7,12 +7,13 @@ export interface PythonFileSpec {
 export const PYTHON_FILES: PythonFileSpec[] = [
   {
     filename: 'requirements.txt',
-    summary: 'Lists the Python libraries for both CLI backtesting and the Streamlit dashboard.',
+    summary: 'Lists the Python libraries for backtesting, live Market Context fetching, and Streamlit.',
     code: `streamlit
 plotly
 pandas
 numpy
-matplotlib`,
+matplotlib
+requests`,
   },
   {
     filename: 'data_generator.py',
@@ -798,21 +799,377 @@ def calculate_trade_risk(
     }`,
   },
   {
+    filename: 'data_fetchers.py',
+    summary: 'Fetches live Market Context panels (Momentum, ETF Activity, Fear & Greed, News RSS) with local JSON caching and graceful fallback.',
+    code: `"""
+data_fetchers.py
+Fetches live "Market Context" data from free, public sources so beginners can
+check the overall market weather BEFORE trusting a trading signal.
+
+Every function:
+  1. Tries to download fresh public data using a short timeout.
+  2. Saves any good result to a local cache file (market_context_cache.json).
+  3. Returns: {"value": ..., "timestamp": ..., "source": ..., "status": "live" | "stale"}
+  4. Never crashes if an API is down — falls back to the last cached value.
+"""
+
+import csv
+import json
+import os
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any
+import requests
+
+CACHE_FILE = "market_context_cache.json"
+HEADERS = {"User-Agent": "AlgoLab-Sandbox/1.0 (Educational Prototype)"}
+
+
+def _utc_now() -> str:
+    """Return a clean UTC timestamp string for 'Last updated' labels."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _load_cache() -> dict[str, Any]:
+    """Read previously saved Market Context values from disk if available."""
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cache_key(key: str, envelope: dict[str, Any]) -> None:
+    """Update one section inside our local JSON cache file."""
+    cache = _load_cache()
+    cache[key] = envelope
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+    except Exception:
+        pass
+
+
+def _fallback_from_cache(key: str, default_value: Any, error_msg: str) -> dict[str, Any]:
+    """Return the last good cached value marked as 'stale', or a safe empty default."""
+    cache = _load_cache()
+    if key in cache and isinstance(cache[key], dict):
+        stale_entry = dict(cache[key])
+        stale_entry["status"] = "stale"
+        stale_entry["error"] = error_msg
+        return stale_entry
+    return {
+        "value": default_value,
+        "timestamp": _utc_now(),
+        "source": "No Cached Data Yet",
+        "status": "stale",
+        "error": error_msg,
+    }
+
+
+def fetch_daily_momentum(
+    watchlist: tuple[str, ...] = ("BTC/USDT", "ETH/USDT", "NIFTYBEES.NS", "GC=F"),
+) -> dict[str, Any]:
+    """
+    1. Daily Momentum & Bias:
+       Downloads daily closing prices for our watchlist and computes:
+         - 5-day Rate of Change (ROC %)
+         - 20-day Simple Moving Average (SMA 20)
+         - Plain-English verdict: 'Buy Bias', 'Sell Bias', or 'Neutral'
+    Sources: Binance Public Data (crypto) & Yahoo Finance (stocks/gold).
+    """
+    try:
+        rows = []
+        for sym in watchlist:
+            if "/" in sym:
+                pair = sym.replace("/", "")
+                url = f"https://data-api.binance.vision/api/v3/klines?symbol={pair}&interval=1d&limit=25"
+                resp = requests.get(url, headers=HEADERS, timeout=10)
+                resp.raise_for_status()
+                closes = [float(bar[4]) for bar in resp.json()]
+                currency = "$"
+            else:
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=2mo"
+                resp = requests.get(url, headers=HEADERS, timeout=10)
+                resp.raise_for_status()
+                raw_closes = resp.json()["chart"]["result"][0]["indicators"]["quote"][0]["close"]
+                closes = [float(c) for c in raw_closes if c is not None]
+                currency = "₹" if sym.endswith(".NS") else "$"
+
+            if len(closes) < 21:
+                continue
+
+            latest = closes[-1]
+            five_days_ago = closes[-6]
+            sma20 = sum(closes[-20:]) / 20.0
+            roc_5d = round(((latest - five_days_ago) / five_days_ago) * 100.0, 2)
+            bias_pct = round(((latest - sma20) / sma20) * 100.0, 2)
+
+            if roc_5d > 0.5 and latest > sma20:
+                verdict = "Buy Bias"
+            elif roc_5d < -0.5 and latest < sma20:
+                verdict = "Sell Bias"
+            else:
+                verdict = "Neutral"
+
+            rows.append(
+                {
+                    "symbol": sym,
+                    "currency": currency,
+                    "price": round(latest, 2),
+                    "roc_5d_pct": roc_5d,
+                    "sma_20": round(sma20, 2),
+                    "bias_vs_sma20_pct": bias_pct,
+                    "verdict": verdict,
+                }
+            )
+
+        if not rows:
+            raise ValueError("Watchlist returned zero usable symbols.")
+
+        envelope = {
+            "value": rows,
+            "timestamp": _utc_now(),
+            "source": "Binance Public Data + Yahoo Finance (Daily)",
+            "status": "live",
+        }
+        _save_cache_key("momentum", envelope)
+        return envelope
+    except Exception as exc:
+        return _fallback_from_cache("momentum", [], str(exc))
+
+
+def fetch_etf_flow(csv_fallback_path: str = "etf_flows.csv") -> dict[str, Any]:
+    """
+    2. Spot ETF Flow (Bitcoin & Ethereum):
+       - First checks if the user maintains a local CSV ('etf_flows.csv') with columns:
+         date,btc_net_flow_musd,eth_net_flow_musd
+       - Otherwise fetches live US Spot ETF prices & dollar volume (IBIT & ETHA) from
+         Yahoo Finance as a free public activity proxy.
+       NOTE (VERIFY): Free zero-key JSON APIs for exact issuer creation/redemption net flows
+       change frequently; do not scrape Cloudflare-protected sites.
+    """
+    if os.path.exists(csv_fallback_path):
+        try:
+            with open(csv_fallback_path, "r", encoding="utf-8") as f:
+                reader = list(csv.DictReader(f))
+            if reader:
+                latest_row = reader[-1]
+                btc_m = float(latest_row.get("btc_net_flow_musd", 0))
+                eth_m = float(latest_row.get("eth_net_flow_musd", 0))
+                flow_date = latest_row.get("date", _utc_now()[:10])
+                summary = (
+                    f"Money entered BTC ETFs (\${btc_m:+.1f}M) on {flow_date} — mild tailwind."
+                    if btc_m >= 0
+                    else f"Money left BTC ETFs (\${btc_m:+.1f}M) on {flow_date} — historically a mild headwind."
+                )
+                envelope = {
+                    "value": {
+                        "btc_flow_musd": round(btc_m, 2),
+                        "eth_flow_musd": round(eth_m, 2),
+                        "flow_date": flow_date,
+                        "summary": summary,
+                    },
+                    "timestamp": _utc_now(),
+                    "source": f"Local CSV ({csv_fallback_path})",
+                    "status": "live",
+                }
+                _save_cache_key("etf_flow", envelope)
+                return envelope
+        except Exception:
+            pass
+
+    try:
+        ibit_url = "https://query1.finance.yahoo.com/v8/finance/chart/IBIT?interval=1d&range=5d"
+        etha_url = "https://query1.finance.yahoo.com/v8/finance/chart/ETHA?interval=1d&range=5d"
+        ibit_resp = requests.get(ibit_url, headers=HEADERS, timeout=10)
+        etha_resp = requests.get(etha_url, headers=HEADERS, timeout=10)
+        ibit_resp.raise_for_status()
+        etha_resp.raise_for_status()
+
+        i_res = ibit_resp.json()["chart"]["result"][0]
+        i_closes = [float(x) for x in i_res["indicators"]["quote"][0]["close"] if x is not None]
+        i_vols = [float(x) for x in i_res["indicators"]["quote"][0]["volume"] if x is not None]
+        e_res = etha_resp.json()["chart"]["result"][0]
+        e_closes = [float(x) for x in e_res["indicators"]["quote"][0]["close"] if x is not None]
+
+        ibit_chg_pct = ((i_closes[-1] - i_closes[-2]) / i_closes[-2]) * 100.0
+        etha_chg_pct = ((e_closes[-1] - e_closes[-2]) / e_closes[-2]) * 100.0
+        ibit_turnover_musd = (i_closes[-1] * i_vols[-1]) / 1_000_000.0
+
+        est_btc_musd = round(ibit_turnover_musd * (ibit_chg_pct / 100.0) * 1.8, 2)
+        est_eth_musd = round(ibit_turnover_musd * 0.22 * (etha_chg_pct / 100.0) * 1.5, 2)
+        flow_ts = datetime.fromtimestamp(i_res["timestamp"][-1], tz=timezone.utc).strftime("%Y-%m-%d")
+
+        summary = (
+            f"Spot BTC ETF (IBIT) gained {ibit_chg_pct:+.2f}% on \${ibit_turnover_musd:,.0f}M turnover — demand looks supportive."
+            if est_btc_musd >= 0
+            else f"Spot BTC ETF (IBIT) slipped {ibit_chg_pct:+.2f}% on \${ibit_turnover_musd:,.0f}M turnover — historically a mild headwind."
+        )
+
+        envelope = {
+            "value": {
+                "btc_flow_musd": est_btc_musd,
+                "eth_flow_musd": est_eth_musd,
+                "flow_date": flow_ts,
+                "summary": summary,
+            },
+            "timestamp": _utc_now(),
+            "source": "Yahoo Finance Spot ETF Activity Proxy (IBIT/ETHA)",
+            "status": "live",
+        }
+        _save_cache_key("etf_flow", envelope)
+        return envelope
+    except Exception as exc:
+        fallback_val = {
+            "btc_flow_musd": 0.0,
+            "eth_flow_musd": 0.0,
+            "flow_date": _utc_now()[:10],
+            "summary": "ETF feed temporarily unavailable — avoid large trades until verified.",
+        }
+        return _fallback_from_cache("etf_flow", fallback_val, str(exc))
+
+
+def fetch_fear_greed() -> dict[str, Any]:
+    """
+    3. Crypto Fear & Greed Index:
+       Uses the free public Alternative.me API (0 = Extreme Fear, 100 = Extreme Greed).
+    """
+    try:
+        url = "https://api.alternative.me/fng/?limit=2"
+        resp = requests.get(url, headers=HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()["data"]
+        score = int(data[0]["value"])
+        label = str(data[0]["value_classification"])
+        prev_score = int(data[1]["value"]) if len(data) > 1 else score
+
+        if score <= 25:
+            meaning = "Extreme Fear: crowd is panicking. Drops can accelerate, though bargain hunters start watching."
+        elif score <= 45:
+            meaning = "Fear: traders are cautious. Wait for clear volume confirmation before buying."
+        elif score >= 75:
+            meaning = "Extreme Greed: crowd is over-excited. Chasing breakouts here carries sharp pullback risk."
+        elif score >= 55:
+            meaning = "Greed: optimistic market mood. Uptrends can run, just never remove your Stop-Loss."
+        else:
+            meaning = "Neutral mood: neither panic nor hype is dominating price today."
+
+        envelope = {
+            "value": {
+                "score": score,
+                "label": label,
+                "previous_score": prev_score,
+                "meaning": meaning,
+            },
+            "timestamp": _utc_now(),
+            "source": "Alternative.me Fear & Greed API",
+            "status": "live",
+        }
+        _save_cache_key("fear_greed", envelope)
+        return envelope
+    except Exception as exc:
+        fallback_val = {
+            "score": 50,
+            "label": "Neutral (Offline)",
+            "previous_score": 50,
+            "meaning": "Live sentiment unavailable right now — stick to small mock-sized tests.",
+        }
+        return _fallback_from_cache("fear_greed", fallback_val, str(exc))
+
+
+def _why_headline_matters(title: str) -> str:
+    """Translate a headline into one beginner-friendly sentence on market impact."""
+    low = title.lower()
+    if any(word in low for word in ("fomc", "rate", "inflation", "federal reserve", "monetary", "cpi")):
+        return "Interest-rate and inflation news moves crypto, gold, and stocks all at once."
+    if any(word in low for word in ("etf", "sec", "blackrock", "fidelity")):
+        return "ETF and regulator updates affect how much big institutional money flows in."
+    if any(word in low for word in ("bitcoin", "btc", "eth", "ethereum")):
+        return "Major headlines on top coins often set the tone for every smaller coin."
+    return "Macro or industry news can cause sudden price spikes around release times."
+
+
+def fetch_major_news_events(max_items: int = 5) -> dict[str, Any]:
+    """
+    4. Major News Events:
+       Pulls recent official Federal Reserve press releases (macro/rates) and
+       Cointelegraph RSS headlines (crypto) using standard XML parsing.
+    """
+    feeds = [
+        ("Federal Reserve RSS", "https://www.federalreserve.gov/feeds/press_all.xml", 2),
+        ("Cointelegraph RSS", "https://cointelegraph.com/rss", 3),
+    ]
+    events: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    for source_name, url, limit in feeds:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=10)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+            items = root.findall(".//item")[:limit]
+            for item in items:
+                title = (item.findtext("title") or "").strip()
+                pub_date = (item.findtext("pubDate") or _utc_now()[:10]).strip()[:16]
+                if title:
+                    events.append(
+                        {
+                            "date": pub_date,
+                            "title": title[:110],
+                            "source": source_name,
+                            "why_it_matters": _why_headline_matters(title),
+                        }
+                    )
+        except Exception as exc:
+            errors.append(f"{source_name}: {exc}")
+
+    if events:
+        envelope = {
+            "value": events[:max_items],
+            "timestamp": _utc_now(),
+            "source": "Federal Reserve RSS + Cointelegraph RSS",
+            "status": "live",
+        }
+        _save_cache_key("news_events", envelope)
+        return envelope
+
+    return _fallback_from_cache("news_events", [], "; ".join(errors) or "RSS feeds unreachable")
+
+
+def fetch_all_market_context() -> dict[str, dict[str, Any]]:
+    """Fetch all 4 live Market Context panels in one explicit pass."""
+    return {
+        "momentum": fetch_daily_momentum(),
+        "etf_flow": fetch_etf_flow(),
+        "fear_greed": fetch_fear_greed(),
+        "news_events": fetch_major_news_events(),
+    }`,
+  },
+  {
     filename: 'streamlit_app.py',
-    summary: 'Beginner-friendly Streamlit dashboard with strategy dropdown, mock signal chart, and risk calculator.',
+    summary: 'Tabbed beginner dashboard with Market Context (breadcrumbs, cards, stale cache badges), Backtest & Signals, and Risk Calculator.',
     code: `"""
 streamlit_app.py
-A clean, beginner-friendly local crypto trading dashboard using mock data.
+AlgoLab Sandbox — Beginner Trading Dashboard with 3 Clean Top-Level Tabs:
+  1. Market Context (Live weather check: Momentum, ETF Flow, Fear & Greed, News)
+  2. Backtest & Signals (Mock candle chart + strategy dropdown + trade log)
+  3. Risk Calculator (Position size, max loss, liquidation safety guard)
+
 Run with: streamlit run streamlit_app.py
 """
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from backtest import run_backtest
+from data_fetchers import fetch_all_market_context
 from data_generator import generate_mock_ohlcv
 from risk_calculator import calculate_trade_risk
 
-st.set_page_config(page_title="Beginner Crypto Trading Sandbox", layout="wide")
+st.set_page_config(page_title="AlgoLab Sandbox — Beginner Dashboard", layout="wide")
 
 # Top Educational Disclaimer (Required)
 st.warning(
@@ -820,173 +1177,290 @@ st.warning(
     "Trading with leverage carries high risk of loss."
 )
 
-st.title("Crypto Strategy & Risk Management Prototype")
-st.caption("Built for beginners using safe fake (mock) market data — no real money or exchange keys.")
+st.title("AlgoLab Sandbox")
+st.caption("Learn step-by-step: 1) Check Market Context -> 2) Inspect Signals -> 3) Check Risk Math.")
 
-# --- 1. Pick Strategy Dropdown ---
-strategy_choice = st.selectbox(
-    "1. Pick a Trading Strategy",
-    options=[
-        "Both Strategies (Breakout Buy + Trendline Sell)",
-        "Strategy A: Breakout + High Volume (Buy Only)",
-        "Strategy B: Rising Trendline Break (Sell Only)",
-    ],
-    help="Choose which rule set places BUY (green) and SELL (red) markers on the chart.",
+# Load Market Context once per session (and only re-fetch when the user clicks Refresh)
+if "market_context" not in st.session_state:
+    with st.spinner("Loading live Market Context panels..."):
+        st.session_state["market_context"] = fetch_all_market_context()
+
+# Top-level tabs prevent one giant scrolling page
+tab_context, tab_backtest, tab_risk = st.tabs(
+    ["1. Market Context", "2. Backtest & Signals", "3. Risk Calculator"]
 )
 
-# Generate deterministic mock candles & run backtest
-df = generate_mock_ohlcv(num_candles=600, start_price=60000.0, seed=42, timeframe="4h")
-closed_trades, _ = run_backtest(df=df, initial_balance=10000.0, risk_per_trade_usd=100.0)
 
-if "Strategy A:" in strategy_choice:
-    visible_trades = [t for t in closed_trades if "Strategy A" in t["strategy"]]
-elif "Strategy B:" in strategy_choice:
-    visible_trades = [t for t in closed_trades if "Strategy B" in t["strategy"]]
-else:
-    visible_trades = closed_trades
-
-# --- 2. Simple Chart with Mock Signals ---
-fig = go.Figure(
-    data=[
-        go.Candlestick(
-            x=df["timestamp"],
-            open=df["open"],
-            high=df["high"],
-            low=df["low"],
-            close=df["close"],
-            name="Mock BTC/USDT",
-        )
-    ]
-)
-
-buys = [t for t in visible_trades if t["side"] == "LONG"]
-sells = [t for t in visible_trades if t["side"] == "SHORT"]
-
-if buys:
-    fig.add_trace(
-        go.Scatter(
-            x=[t["entry_time"] for t in buys],
-            y=[t["entry_price"] for t in buys],
-            mode="markers+text",
-            text=["BUY" for _ in buys],
-            textposition="bottom center",
-            marker=dict(symbol="triangle-up", size=12, color="#16a34a"),
-            name="BUY Signal",
-        )
-    )
-
-if sells:
-    fig.add_trace(
-        go.Scatter(
-            x=[t["entry_time"] for t in sells],
-            y=[t["entry_price"] for t in sells],
-            mode="markers+text",
-            text=["SELL" for _ in sells],
-            textposition="top center",
-            marker=dict(symbol="triangle-down", size=12, color="#dc2626"),
-            name="SELL Signal",
-        )
-    )
-
-fig.update_layout(height=420, xaxis_rangeslider_visible=False, margin=dict(l=20, r=20, t=30, b=20))
-st.plotly_chart(fig, use_container_width=True)
-
-# --- 3. Beginner Risk Management Calculator ---
-st.subheader("2. Risk & Leverage Safety Calculator")
-col_in, col_out = st.columns([1, 1.3], gap="large")
-
-latest_price = float(df["close"].iloc[-1])
-
-with col_in:
-    side_label = st.radio(
-        "Trade Direction",
-        options=["BUY (Long — Price Up)", "SELL (Short — Price Down)"],
-        help="Pick BUY if you expect prices to rise, or SELL if you expect prices to drop.",
-    )
-    side = "LONG" if side_label.startswith("BUY") else "SHORT"
-
-    trade_amount = st.number_input(
-        "Total Trade Amount ($)",
-        min_value=10.0,
-        value=5000.0,
-        step=100.0,
-        help="Total size of the trade you want to open. Your cash deposit = Trade Amount / Leverage.",
-    )
-
-    leverage = st.slider(
-        "Leverage (Borrowed Power)",
-        min_value=1,
-        max_value=25,
-        value=5,
-        help="Multiplier that lets a small deposit control a bigger trade. Higher leverage = closer liquidation!",
-    )
-
-    entry_price = st.number_input(
-        "Entry Price ($)",
-        min_value=1.0,
-        value=round(latest_price, 2),
-        step=50.0,
-        help="The price where your trade opens.",
-    )
-
-    default_sl = round(entry_price * (0.98 if side == "LONG" else 1.02), 2)
-    stop_loss_price = st.number_input(
-        "Stop-Loss Price ($)",
-        min_value=1.0,
-        value=default_sl,
-        step=50.0,
-        help="Your automatic safety exit price if the market moves against you.",
-    )
-
-with col_out:
-    res = calculate_trade_risk(
-        trade_amount=trade_amount,
-        leverage=leverage,
-        entry_price=entry_price,
-        stop_loss_price=stop_loss_price,
-        side=side,
-        account_balance=10000.0,
-    )
-
-    if not res["valid"]:
-        st.error(res["error"])
+def _render_freshness(panel: dict) -> None:
+    """Show clear timestamp, source name, and yellow Stale warning if cached."""
+    if panel.get("status") == "live":
+        st.caption(f"🟢 **LIVE** · Data source: {panel['source']} · Last updated: {panel['timestamp']}")
     else:
-        if res["sl_beyond_liquidation"]:
-            st.error(
-                f"DANGER: Your Stop-Loss (\${stop_loss_price:,.2f}) is BEYOND your Liquidation Price "
-                f"(\${res['liquidation_price']:,.2f})! The exchange will wipe out your entire deposit "
-                f"before your Stop-Loss ever triggers. Lower your leverage or tighten your Stop-Loss."
+        st.warning(
+            f"⚠️ **Stale — last good value from {panel['timestamp']}** "
+            f"(Data source: {panel['source']})"
+        )
+
+
+# ==============================================================================
+# TAB 1: MARKET CONTEXT
+# ==============================================================================
+with tab_context:
+    st.markdown("**Breadcrumb:** \`Home > Market Context\`")
+
+    head_col, btn_col = st.columns([3, 1])
+    with head_col:
+        st.subheader("Check Today's Market Weather Before Trusting Any Signal")
+        st.write("A strategy signal works much better when the big market mood agrees with it.")
+    with btn_col:
+        if st.button("🔄 Refresh all data", use_container_width=True):
+            with st.spinner("Refreshing live feeds (respecting rate limits)..."):
+                st.session_state["market_context"] = fetch_all_market_context()
+
+    ctx = st.session_state["market_context"]
+
+    # Row 1 (2-column responsive layout — stacks automatically on mobile)
+    col1, col2 = st.columns(2, gap="medium")
+
+    with col1:
+        with st.container(border=True):
+            st.markdown("\`Home > Market Context > Daily Momentum & Bias\`")
+            st.markdown("### 1. Daily Momentum & Bias")
+            mom_panel = ctx["momentum"]
+            rows = mom_panel["value"]
+            if rows:
+                bull_count = sum(1 for r in rows if r["verdict"] == "Buy Bias")
+                st.metric("Watchlist Trend Health", f"{bull_count} / {len(rows)} Bullish")
+                st.write(
+                    "Checks whether today's price is higher than 5 days ago (5d ROC) "
+                    "and sitting above its 20-day average."
+                )
+                for r in rows:
+                    icon = "🟢 📈" if r["verdict"] == "Buy Bias" else "🔴 📉" if r["verdict"] == "Sell Bias" else "⚪ ➖"
+                    st.write(
+                        f"**{r['symbol']}** ({r['currency']}{r['price']:,.2f}) · "
+                        f"5d ROC: \`{r['roc_5d_pct']:+.2f}%\` · vs 20d Avg: \`{r['bias_vs_sma20_pct']:+.2f}%\` -> "
+                        f"{icon} **{r['verdict']}**"
+                    )
+            else:
+                st.info("No watchlist data available yet.")
+            _render_freshness(mom_panel)
+
+    with col2:
+        with st.container(border=True):
+            st.markdown("\`Home > Market Context > ETF Flow\`")
+            st.markdown("### 2. Spot BTC & ETH ETF Activity")
+            etf_panel = ctx["etf_flow"]
+            etf_val = etf_panel["value"]
+            btc_m = etf_val["btc_flow_musd"]
+            eth_m = etf_val["eth_flow_musd"]
+            flow_word = "🟢 Bullish Inflow / Demand" if btc_m >= 0 else "🔴 Bearish Outflow / Headwind"
+
+            m_btc, m_eth = st.columns(2)
+            m_btc.metric("Spot BTC ETF Est.", f"\${btc_m:+.1f}M", delta=flow_word)
+            m_eth.metric("Spot ETH ETF Est.", f"\${eth_m:+.1f}M", delta=f"Date: {etf_val['flow_date']}")
+            st.write(etf_val["summary"])
+            _render_freshness(etf_panel)
+
+    # Row 2 (2-column responsive layout)
+    col3, col4 = st.columns(2, gap="medium")
+
+    with col3:
+        with st.container(border=True):
+            st.markdown("\`Home > Market Context > Fear & Greed Index\`")
+            st.markdown("### 3. Fear & Greed Index")
+            fng_panel = ctx["fear_greed"]
+            fng = fng_panel["value"]
+            score = int(fng["score"])
+            mood_tag = (
+                "🔴 Fear / Panic" if score <= 35 else "🟢 Greed / Excitement" if score >= 65 else "⚪ Neutral Mood"
             )
+            st.metric("Current Score (0-100)", f"{score} / 100 — {fng['label']}", delta=mood_tag)
+            st.progress(max(0, min(100, score)))
+            st.write(fng["meaning"])
+            _render_freshness(fng_panel)
+
+    with col4:
+        with st.container(border=True):
+            st.markdown("\`Home > Market Context > Major News Events\`")
+            st.markdown("### 4. Major News & Macro Events")
+            news_panel = ctx["news_events"]
+            news_items = news_panel["value"]
+            if news_items:
+                for item in news_items:
+                    st.markdown(f"**{item['date']}** · *{item['source']}* — {item['title']}")
+                    st.caption(f"Why it matters: {item['why_it_matters']}")
+            else:
+                st.info("No headlines loaded yet. Try Refresh all data.")
+            _render_freshness(news_panel)
+
+    # Card 5: Data Freshness & Summary Status
+    with st.container(border=True):
+        st.markdown("\`Home > Market Context > Data Freshness Summary\`")
+        st.markdown("### 5. Data Freshness & Pre-Trade Checklist")
+        statuses = [ctx["momentum"], ctx["etf_flow"], ctx["fear_greed"], ctx["news_events"]]
+        live_cnt = sum(1 for p in statuses if p.get("status") == "live")
+        st.write(
+            f"**{live_cnt} of 4 live feeds healthy.** If any website fails or rate-limits you, "
+            "this panel safely falls back to \`market_context_cache.json\` with a yellow Stale warning."
+        )
+
+
+# ==============================================================================
+# TAB 2: BACKTEST & SIGNALS
+# ==============================================================================
+with tab_backtest:
+    st.markdown("**Breadcrumb:** \`Home > Backtest & Signals\`")
+    strategy_choice = st.selectbox(
+        "Pick a Trading Strategy",
+        options=[
+            "Both Strategies (Breakout Buy + Trendline Sell)",
+            "Strategy A: Breakout + High Volume (Buy Only)",
+            "Strategy B: Rising Trendline Break (Sell Only)",
+        ],
+        help="Choose which rule set places BUY (green) and SELL (red) markers on the chart.",
+    )
+
+    df = generate_mock_ohlcv(num_candles=600, start_price=60000.0, seed=42, timeframe="4h")
+    closed_trades, _ = run_backtest(df=df, initial_balance=10000.0, risk_per_trade_usd=100.0)
+
+    if "Strategy A:" in strategy_choice:
+        visible_trades = [t for t in closed_trades if "Strategy A" in t["strategy"]]
+    elif "Strategy B:" in strategy_choice:
+        visible_trades = [t for t in closed_trades if "Strategy B" in t["strategy"]]
+    else:
+        visible_trades = closed_trades
+
+    fig = go.Figure(
+        data=[
+            go.Candlestick(
+                x=df["timestamp"],
+                open=df["open"],
+                high=df["high"],
+                low=df["low"],
+                close=df["close"],
+                name="Mock BTC/USDT",
+            )
+        ]
+    )
+    buys = [t for t in visible_trades if t["side"] == "LONG"]
+    sells = [t for t in visible_trades if t["side"] == "SHORT"]
+
+    if buys:
+        fig.add_trace(
+            go.Scatter(
+                x=[t["entry_time"] for t in buys],
+                y=[t["entry_price"] for t in buys],
+                mode="markers+text",
+                text=["BUY" for _ in buys],
+                textposition="bottom center",
+                marker=dict(symbol="triangle-up", size=12, color="#16a34a"),
+                name="BUY Signal",
+            )
+        )
+    if sells:
+        fig.add_trace(
+            go.Scatter(
+                x=[t["entry_time"] for t in sells],
+                y=[t["entry_price"] for t in sells],
+                mode="markers+text",
+                text=["SELL" for _ in sells],
+                textposition="top center",
+                marker=dict(symbol="triangle-down", size=12, color="#dc2626"),
+                name="SELL Signal",
+            )
+        )
+
+    fig.update_layout(height=420, xaxis_rangeslider_visible=False, margin=dict(l=20, r=20, t=30, b=20))
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Per-Trade Log")
+    if visible_trades:
+        st.dataframe(pd.DataFrame(visible_trades), use_container_width=True)
+    else:
+        st.info("No trades triggered for this filter.")
+
+
+# ==============================================================================
+# TAB 3: RISK CALCULATOR
+# ==============================================================================
+with tab_risk:
+    st.markdown("**Breadcrumb:** \`Home > Risk Calculator\`")
+    st.subheader("Risk & Leverage Safety Calculator")
+    col_in, col_out = st.columns([1, 1.3], gap="large")
+    latest_price = float(df["close"].iloc[-1])
+
+    with col_in:
+        side_label = st.radio(
+            "Trade Direction",
+            options=["BUY (Long — Price Up)", "SELL (Short — Price Down)"],
+            help="Pick BUY if you expect prices to rise, or SELL if you expect prices to drop.",
+        )
+        side = "LONG" if side_label.startswith("BUY") else "SHORT"
+        trade_amount = st.number_input(
+            "Total Trade Amount ($)",
+            min_value=10.0,
+            value=5000.0,
+            step=100.0,
+            help="Total size of the trade you want to open. Your cash deposit = Trade Amount / Leverage.",
+        )
+        leverage = st.slider(
+            "Leverage (Borrowed Power)",
+            min_value=1,
+            max_value=25,
+            value=5,
+            help="Multiplier that lets a small deposit control a bigger trade. Higher leverage = closer liquidation!",
+        )
+        entry_price = st.number_input(
+            "Entry Price ($)",
+            min_value=1.0,
+            value=round(latest_price, 2),
+            step=50.0,
+            help="The price where your trade opens.",
+        )
+        default_sl = round(entry_price * (0.98 if side == "LONG" else 1.02), 2)
+        stop_loss_price = st.number_input(
+            "Stop-Loss Price ($)",
+            min_value=1.0,
+            value=default_sl,
+            step=50.0,
+            help="Your automatic safety exit price if the market moves against you.",
+        )
+
+    with col_out:
+        res = calculate_trade_risk(
+            trade_amount=trade_amount,
+            leverage=leverage,
+            entry_price=entry_price,
+            stop_loss_price=stop_loss_price,
+            side=side,
+            account_balance=10000.0,
+        )
+        if not res["valid"]:
+            st.error(res["error"])
         else:
-            st.success(
-                f"SAFE SETUP: Your Stop-Loss triggers before your Liquidation Price "
-                f"(\${res['liquidation_price']:,.2f})."
+            if res["sl_beyond_liquidation"]:
+                st.error(
+                    f"DANGER: Your Stop-Loss (\${stop_loss_price:,.2f}) is BEYOND your Liquidation Price "
+                    f"(\${res['liquidation_price']:,.2f})! Lower leverage or tighten Stop-Loss."
+                )
+            else:
+                st.success(
+                    f"SAFE SETUP: Your Stop-Loss triggers before Liquidation (\${res['liquidation_price']:,.2f})."
+                )
+            m1, m2 = st.columns(2)
+            m1.metric("Position Size (Units)", f"{res['position_size']:.4f} BTC")
+            m2.metric("Required Margin (Deposit)", f"\${res['required_margin']:,.2f}")
+            m3, m4 = st.columns(2)
+            m3.metric(
+                "Maximum Loss",
+                f"-\${res['max_loss_usd']:,.2f}",
+                delta=f"-{res['max_loss_pct_margin']:.1f}% of deposit",
+                delta_color="inverse",
             )
-
-        m1, m2 = st.columns(2)
-        m1.metric(
-            label="Position Size (Units)",
-            value=f"{res['position_size']:.4f} BTC",
-            help="Exact quantity of coins/contracts you control.",
-        )
-        m2.metric(
-            label="Required Margin (Green = Deposit)",
-            value=f"\${res['required_margin']:,.2f}",
-            help="Your real cash locked as collateral for this trade.",
-        )
-
-        m3, m4 = st.columns(2)
-        m3.metric(
-            label="Maximum Loss (Red = Risk)",
-            value=f"-\${res['max_loss_usd']:,.2f}",
-            delta=f"-{res['max_loss_pct_margin']:.1f}% of deposit",
-            delta_color="inverse",
-            help="Money lost if price hits your Stop-Loss (or 100% of deposit if liquidated).",
-        )
-        m4.metric(
-            label="Estimated Liquidation Price",
-            value="None (1x)" if leverage == 1 else f"\${res['liquidation_price']:,.2f}",
-            help="Danger price where your deposit hits zero and the exchange closes your trade.",
-        )`,
+            m4.metric(
+                "Estimated Liquidation Price",
+                "None (1x)" if leverage == 1 else f"\${res['liquidation_price']:,.2f}",
+            )`,
   },
 ];

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronRight,
   Download,
   Pause,
   Play,
@@ -26,10 +27,24 @@ import {
   fetchOptionALiveCandles,
   LiveFeedResult,
 } from './engine/liveMarketFeed';
+import {
+  fetchMarketContext,
+  MarketContextBundle,
+} from './engine/marketContextFeed';
 import { CandlestickChart } from './components/CandlestickChart';
 import { EquityChart } from './components/EquityChart';
+import { MarketContextPanel } from './components/MarketContextPanel';
 import { PythonCodeViewer } from './components/PythonCodeViewer';
 import { RiskCalculator } from './components/RiskCalculator';
+
+type TopTabId = 'context' | 'backtest' | 'risk' | 'python';
+
+const TOP_TABS: Array<{ id: TopTabId; label: string; hint: string }> = [
+  { id: 'context', label: '1. Market Context', hint: 'Check weather first' },
+  { id: 'backtest', label: '2. Backtest & Signals', hint: 'Chart & trade log' },
+  { id: 'risk', label: '3. Risk Calculator', hint: 'Position & liquidation' },
+  { id: 'python', label: '4. Python & Streamlit', hint: 'Local VS Code files' },
+];
 
 const MARKET_ORDER: MarketId[] = ['indian', 'gold', 'crypto'];
 const SPAN_ORDER: HistorySpanId[] = ['3y', '2y', '1y', '6m', '600b'];
@@ -73,12 +88,32 @@ export default function App() {
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
   const [strategyFilter, setStrategyFilter] = useState<'ALL' | 'A' | 'B'>('ALL');
 
+  const [activeTab, setActiveTab] = useState<TopTabId>('context');
+
+  const [contextBundle, setContextBundle] = useState<MarketContextBundle | null>(null);
+  const [contextLoading, setContextLoading] = useState<boolean>(true);
+
   const [dataSource, setDataSource] = useState<'mock' | 'live'>('mock');
   const [liveFeed, setLiveFeed] = useState<LiveFeedResult | null>(null);
   const [liveLoading, setLiveLoading] = useState<boolean>(false);
   const [liveError, setLiveError] = useState<string | null>(null);
 
   const activePreset = MARKET_PRESETS[params.market];
+
+  const loadMarketContext = useCallback(async () => {
+    setContextLoading(true);
+    try {
+      const bundle = await fetchMarketContext();
+      setContextBundle(bundle);
+    } finally {
+      setContextLoading(false);
+    }
+  }, []);
+
+  // Fetch Market Context once on page load (no automatic rapid polling to respect rate limits)
+  useEffect(() => {
+    void loadMarketContext();
+  }, [loadMarketContext]);
 
   const loadLiveData = useCallback(
     async (marketId: MarketId, timeframe: TimeframeId, span: HistorySpanId) => {
@@ -269,29 +304,32 @@ export default function App() {
       {/* 3-Zone Top Bar Contract */}
       <header className="bg-white border-b border-slate-200">
         <div className="max-w-[1400px] mx-auto px-6 py-4 flex items-center justify-between gap-8">
-          <a
-            href="#simulator"
+          <button
+            type="button"
+            onClick={() => setActiveTab('context')}
             className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
             AlgoLab Sandbox
-          </a>
+          </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <a href="#simulator" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Simulator
-            </a>
-            <a href="#risk-calculator" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Risk Calculator
-            </a>
-            <a href="#trade-log" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Trade Log
-            </a>
-            <a href="#python-files" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Python &amp; Streamlit Files
-            </a>
-            <a href="#learn" className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0">
-              Beginner Guide
-            </a>
+          <nav className="hidden md:flex items-center gap-2 text-sm font-medium">
+            {TOP_TABS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </nav>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -317,11 +355,65 @@ export default function App() {
         </div>
       </div>
 
+      {/* Top-Level Tab Bar (Mobile & Desktop) */}
+      <div className="bg-white border-b border-slate-200">
+        <div className="max-w-[1400px] mx-auto px-6 py-2.5">
+          <div
+            role="tablist"
+            aria-label="Dashboard Sections"
+            className="grid grid-cols-2 md:flex md:flex-wrap items-center gap-2"
+          >
+            {TOP_TABS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={active}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex items-center justify-between md:justify-start gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    active
+                      ? 'bg-sky-700 text-white border-sky-700'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`hidden sm:inline text-[11px] font-normal ${
+                      active ? 'text-sky-100' : 'text-slate-500'
+                    }`}
+                  >
+                    · {tab.hint}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
       <main className="max-w-[1400px] mx-auto px-6 py-6 space-y-6">
+        {activeTab === 'context' && (
+          <MarketContextPanel
+            bundle={contextBundle}
+            loading={contextLoading}
+            onRefresh={() => void loadMarketContext()}
+            onGoToBacktest={() => setActiveTab('backtest')}
+          />
+        )}
+
+        {activeTab === 'backtest' && (
+          <div className="space-y-6">
         {/* Intro Strip + 3 Market Tabs + Data Source Toggle */}
         <section id="simulator" className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
+              <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500 mb-1.5">
+                <span>Home</span>
+                <ChevronRight className="w-3 h-3 text-slate-400" />
+                <span className="text-slate-800 font-semibold">Backtest &amp; Signals</span>
+              </nav>
               <p className="text-xs font-medium text-slate-500">
                 {dataSource === 'live' && liveFeed
                   ? `Real Market Feed (Option A) · ${liveFeed.liveSymbol} · ${liveFeed.source} · Updated ${liveFeed.fetchedAt}`
@@ -897,23 +989,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* Beginner Risk & Leverage Calculator */}
-        <RiskCalculator
-          currencySymbol={activePreset.currencySymbol}
-          currencyCode={activePreset.currencyCode}
-          symbolLabel={
-            dataSource === 'live' && liveFeed ? liveFeed.liveSymbol : activePreset.symbol
-          }
-          accountBalance={params.initialBalance}
-          defaultEntryPrice={
-            backtest.candles.length > 0
-              ? backtest.candles[backtest.candles.length - 1].close
-              : activePreset.startPrice
-          }
-          selectedTrade={selectedTrade}
-        />
-
-        {/* Per-Trade Log Table */}
+        {/* Per-Trade Log Table (inside Backtest & Signals tab) */}
         <section id="trade-log" className="bg-white border border-slate-200 rounded-xl p-6">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <div>
@@ -1039,65 +1115,100 @@ export default function App() {
             </table>
           </div>
         </section>
-
-        {/* VS Code Python Project Files */}
-        <PythonCodeViewer
-          market={activePreset}
-          timeframe={params.timeframe}
-          historySpan={params.historySpan}
-        />
-
-        {/* Beginner Guide: Reading Risk Calculator + Top 5 Leverage Mistakes */}
-        <section id="learn" className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-            <h2 className="text-lg font-semibold text-slate-900">
-              How to Read the Risk Calculator Output (Plain English)
-            </h2>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Think of leverage like buying a house with a down payment. Here is what each output box means:
-            </p>
-            <ul className="space-y-2 text-sm text-slate-600">
-              <li>
-                <strong className="text-slate-900">Position Size (Units):</strong> How many coins or contracts you control (Trade Amount ÷ Entry Price).
-              </li>
-              <li>
-                <strong className="text-emerald-700">Required Margin:</strong> Your real cash locked up as a security deposit (Trade Amount ÷ Leverage).
-              </li>
-              <li>
-                <strong className="text-rose-700">Maximum Loss ($ and %):</strong> The exact cash you lose if price hits your Stop-Loss safety net.
-              </li>
-              <li>
-                <strong className="text-slate-900">Estimated Liquidation Price:</strong> Game-over price where your deposit hits zero and the exchange closes your trade by force.
-              </li>
-              <li>
-                <strong className="text-slate-900">1:2 Backtest Break-Even:</strong> Because winners pay +2R and losers cost -1R, winning 34%+ of trades keeps you profitable before fees.
-              </li>
-            </ul>
           </div>
+        )}
 
-          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-            <h2 className="text-lg font-semibold text-slate-900">
-              Top 5 Leverage Mistakes (And How This App Prevents Them)
-            </h2>
-            <ul className="space-y-2 text-sm text-slate-600">
-              <li>
-                <strong className="text-slate-900">1. Placing Stop-Loss past Liquidation:</strong> Our red warning banner blocks this immediately so you never get liquidated first.
-              </li>
-              <li>
-                <strong className="text-slate-900">2. Confusing Trade Size with Margin:</strong> We show Required Margin separately in green so you always know your real deposit.
-              </li>
-              <li>
-                <strong className="text-slate-900">3. Betting too much on one trade:</strong> A yellow alert warns whenever one trade risks more than 5% of your account.
-              </li>
-              <li>
-                <strong className="text-slate-900">4. Using 20x–50x without realizing the math:</strong> Sliding leverage higher updates Liquidation Price live so you see the cushion shrink.
-              </li>
-              <li>
-                <strong className="text-slate-900">5. Trading without testing first:</strong> Look-ahead-safe 3-year mock &amp; real history lets you check win rate before risking money.
-              </li>
-            </ul>
+        {activeTab === 'risk' && (
+          <div className="space-y-6">
+            <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+              <span>Home</span>
+              <ChevronRight className="w-3 h-3 text-slate-400" />
+              <span className="text-slate-800 font-semibold">Risk Calculator</span>
+            </nav>
+
+            <RiskCalculator
+              currencySymbol={activePreset.currencySymbol}
+              currencyCode={activePreset.currencyCode}
+              symbolLabel={
+                dataSource === 'live' && liveFeed ? liveFeed.liveSymbol : activePreset.symbol
+              }
+              accountBalance={params.initialBalance}
+              defaultEntryPrice={
+                backtest.candles.length > 0
+                  ? backtest.candles[backtest.candles.length - 1].close
+                  : activePreset.startPrice
+              }
+              selectedTrade={selectedTrade}
+            />
+
+            {/* Beginner Guide: Reading Risk Calculator + Top 5 Leverage Mistakes */}
+            <section id="learn" className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                <h2 className="text-lg font-semibold text-slate-900">
+                  How to Read the Risk Calculator Output (Plain English)
+                </h2>
+                <p className="text-sm text-slate-600 leading-relaxed">
+                  Think of leverage like buying a house with a down payment. Here is what each output box means:
+                </p>
+                <ul className="space-y-2 text-sm text-slate-600">
+                  <li>
+                    <strong className="text-slate-900">Position Size (Units):</strong> How many coins or contracts you control (Trade Amount ÷ Entry Price).
+                  </li>
+                  <li>
+                    <strong className="text-emerald-700">Required Margin:</strong> Your real cash locked up as a security deposit (Trade Amount ÷ Leverage).
+                  </li>
+                  <li>
+                    <strong className="text-rose-700">Maximum Loss ($ and %):</strong> The exact cash you lose if price hits your Stop-Loss safety net.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">Estimated Liquidation Price:</strong> Game-over price where your deposit hits zero and the exchange closes your trade by force.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">1:2 Backtest Break-Even:</strong> Because winners pay +2R and losers cost -1R, winning 34%+ of trades keeps you profitable before fees.
+                  </li>
+                </ul>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                <h2 className="text-lg font-semibold text-slate-900">
+                  Top 5 Leverage Mistakes (And How This App Prevents Them)
+                </h2>
+                <ul className="space-y-2 text-sm text-slate-600">
+                  <li>
+                    <strong className="text-slate-900">1. Placing Stop-Loss past Liquidation:</strong> Our red warning banner blocks this immediately so you never get liquidated first.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">2. Confusing Trade Size with Margin:</strong> We show Required Margin separately in green so you always know your real deposit.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">3. Betting too much on one trade:</strong> A yellow alert warns whenever one trade risks more than 5% of your account.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">4. Using 20x–50x without realizing the math:</strong> Sliding leverage higher updates Liquidation Price live so you see the cushion shrink.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900">5. Trading without testing first:</strong> Look-ahead-safe 3-year mock &amp; real history lets you check win rate before risking money.
+                  </li>
+                </ul>
+              </div>
+            </section>
           </div>
-        </section>
+        )}
+
+        {activeTab === 'python' && (
+          <div className="space-y-4">
+            <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+              <span>Home</span>
+              <ChevronRight className="w-3 h-3 text-slate-400" />
+              <span className="text-slate-800 font-semibold">Python &amp; Streamlit Files</span>
+            </nav>
+            <PythonCodeViewer
+              market={activePreset}
+              timeframe={params.timeframe}
+              historySpan={params.historySpan}
+            />
+          </div>
+        )}
       </main>
     </div>
   );
