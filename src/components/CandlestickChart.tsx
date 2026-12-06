@@ -7,6 +7,11 @@ import {
   TimeframeId,
   TradeRecord,
 } from '../engine/backtestEngine';
+import {
+  analyzePriceAction,
+  formatAssetPrice,
+  PriceActionSignal,
+} from '../engine/priceActionEngine';
 
 interface CandlestickChartProps {
   candles: Candle[];
@@ -46,11 +51,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   volumeUnit,
 }) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [selectedPaSignalIdx, setSelectedPaSignalIdx] = useState<number | null>(null);
+  const [showSR, setShowSR] = useState<boolean>(true);
+  const [showEma, setShowEma] = useState<boolean>(true);
+  const [showPaSignals, setShowPaSignals] = useState<boolean>(true);
+
+  const analysis = useMemo(() => analyzePriceAction(candles), [candles]);
 
   const width = 920;
   const height = 420;
-  const padLeft = 66;
-  const padRight = 20;
+  const padLeft = 74;
+  const padRight = 24;
   const padTop = 30;
   const priceHeight = 252;
   const volTop = 312;
@@ -63,6 +74,22 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     () => candles.slice(safeStart, safeStart + safeCount),
     [candles, safeStart, safeCount],
   );
+
+  const visiblePaSignals = useMemo(
+    () =>
+      analysis.signals.filter(
+        (s) => s.index >= safeStart && s.index < safeStart + safeCount,
+      ),
+    [analysis.signals, safeStart, safeCount],
+  );
+
+  const activePaSignal: PriceActionSignal | null = useMemo(() => {
+    if (selectedPaSignalIdx !== null) {
+      const found = visiblePaSignals.find((s) => s.index === selectedPaSignalIdx);
+      if (found) return found;
+    }
+    return visiblePaSignals[visiblePaSignals.length - 1] ?? analysis.latestSignal;
+  }, [selectedPaSignalIdx, visiblePaSignals, analysis.latestSignal]);
 
   const { minPrice, maxPrice, maxVol } = useMemo(() => {
     if (visibleCandles.length === 0) {
@@ -86,9 +113,26 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       hi = Math.max(hi, selectedTrade.stopLoss, selectedTrade.takeProfit);
     }
 
+    if (showSR) {
+      for (const z of [...analysis.supports, ...analysis.resistances]) {
+        if (z.price >= lo * 0.85 && z.price <= hi * 1.15) {
+          lo = Math.min(lo, z.bandLow);
+          hi = Math.max(hi, z.bandHigh);
+        }
+      }
+    }
+
     const pad = Math.max((hi - lo) * 0.12, hi * 0.003);
     return { minPrice: lo - pad, maxPrice: hi + pad, maxVol: mv * 1.15 };
-  }, [visibleCandles, selectedTrade, safeStart, safeCount]);
+  }, [
+    visibleCandles,
+    selectedTrade,
+    safeStart,
+    safeCount,
+    showSR,
+    analysis.supports,
+    analysis.resistances,
+  ]);
 
   const xForIndex = (globalIdx: number) => {
     const localIdx = globalIdx - safeStart;
@@ -97,7 +141,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   };
 
   const yForPrice = (price: number) => {
-    const ratio = (price - minPrice) / Math.max(maxPrice - minPrice, 1);
+    const ratio = (price - minPrice) / Math.max(maxPrice - minPrice, 1e-9);
     return padTop + priceHeight - ratio * priceHeight;
   };
 
@@ -119,6 +163,30 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
     return ticks;
   }, [minPrice, maxPrice]);
+
+  const ema20Points = useMemo(() => {
+    if (visibleCandles.length < 2) return '';
+    return visibleCandles
+      .map((c) => {
+        const val = analysis.ema20[c.index];
+        if (!Number.isFinite(val)) return null;
+        return `${xForIndex(c.index).toFixed(1)},${yForPrice(val).toFixed(1)}`;
+      })
+      .filter(Boolean)
+      .join(' ');
+  }, [visibleCandles, analysis.ema20, safeStart, minPrice, maxPrice]);
+
+  const ema50Points = useMemo(() => {
+    if (visibleCandles.length < 2) return '';
+    return visibleCandles
+      .map((c) => {
+        const val = analysis.ema50[c.index];
+        if (!Number.isFinite(val)) return null;
+        return `${xForIndex(c.index).toFixed(1)},${yForPrice(val).toFixed(1)}`;
+      })
+      .filter(Boolean)
+      .join(' ');
+  }, [visibleCandles, analysis.ema50, safeStart, minPrice, maxPrice]);
 
   const visibleTrades = useMemo(
     () =>
@@ -154,11 +222,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-      {/* Header Row: Chart Title + 5m/15m/1h/4h Timeframe Tabs + Pan/Zoom */}
+      {/* Header Row: Chart Title + Overlay Toggles + Timeframe + Pan/Zoom */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            {symbolLabel} · {TIMEFRAME_CONFIG[timeframe].label} Chart &amp; Buy/Sell Signals
+            {symbolLabel} · {TIMEFRAME_CONFIG[timeframe].label} Chart, S/R Zones &amp; Buy/Sell Signals
           </h2>
           <p className="text-xs text-slate-500">
             Candles {safeStart + 1}–{Math.min(safeStart + safeCount, candles.length)} of{' '}
@@ -173,12 +241,43 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               </>
             )}
             <span className="mx-1.5" aria-hidden="true">·</span>
-            Click any BUY or SELL flag to see why the bot entered
+            Click any Strategy or PA signal marker to inspect
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Requested Timeframes: 5m, 15m, 1h, 4h */}
+          {/* Price Action / S&R / EMA Overlay Toggles */}
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-[11px] font-medium">
+            <button
+              type="button"
+              onClick={() => setShowSR((v) => !v)}
+              className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                showSR ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              S/R Zones
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowEma((v) => !v)}
+              className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                showEma ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              EMA 20/50
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPaSignals((v) => !v)}
+              className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                showPaSignals ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              PA Signals
+            </button>
+          </div>
+
+          {/* Requested Timeframes: 5m, 15m, 1h, 4h, 1d */}
           <div
             role="group"
             aria-label="Chart Timeframe"
@@ -286,9 +385,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       {hoveredCandle && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 px-2.5 py-1.5 bg-slate-50 rounded-lg font-mono tabular-nums">
           <span className="text-slate-900 font-medium">{hoveredCandle.timestamp}</span>
-          <span>O: {currencySymbol}{hoveredCandle.open.toLocaleString()}</span>
-          <span>H: {currencySymbol}{hoveredCandle.high.toLocaleString()}</span>
-          <span>L: {currencySymbol}{hoveredCandle.low.toLocaleString()}</span>
+          <span>O: {formatAssetPrice(hoveredCandle.open, currencySymbol)}</span>
+          <span>H: {formatAssetPrice(hoveredCandle.high, currencySymbol)}</span>
+          <span>L: {formatAssetPrice(hoveredCandle.low, currencySymbol)}</span>
           <span
             className={
               hoveredCandle.close >= hoveredCandle.open
@@ -296,7 +395,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 : 'text-rose-700 font-medium'
             }
           >
-            C: {currencySymbol}{hoveredCandle.close.toLocaleString()}
+            C: {formatAssetPrice(hoveredCandle.close, currencySymbol)}
           </span>
           <span>Vol: {hoveredCandle.volume.toLocaleString()} {volumeUnit}</span>
         </div>
@@ -330,12 +429,76 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   fill="#64748B"
                   className="font-mono tabular-nums"
                 >
-                  {currencySymbol}
-                  {tick < 1000 ? tick.toFixed(1) : Math.round(tick).toLocaleString()}
+                  {formatAssetPrice(tick, currencySymbol)}
                 </text>
               </g>
             );
           })}
+
+          {/* Support & Resistance Horizontal Zones */}
+          {showSR &&
+            [...analysis.supports, ...analysis.resistances].map((zone) => {
+              if (zone.price < minPrice || zone.price > maxPrice) return null;
+              const yMid = yForPrice(zone.price);
+              const yTop = yForPrice(Math.min(maxPrice, zone.bandHigh));
+              const yBot = yForPrice(Math.max(minPrice, zone.bandLow));
+              const isSup = zone.kind === 'support';
+              const stroke = isSup ? '#059669' : '#E11D48';
+              const labelY = isSup
+                ? Math.min(padTop + priceHeight - 4, yMid + 11)
+                : Math.max(padTop + 10, yMid - 4);
+
+              return (
+                <g key={zone.id}>
+                  <rect
+                    x={padLeft}
+                    y={Math.min(yTop, yBot)}
+                    width={plotWidth}
+                    height={Math.max(3, Math.abs(yBot - yTop))}
+                    fill={stroke}
+                    fillOpacity={0.075}
+                  />
+                  <line
+                    x1={padLeft}
+                    y1={yMid}
+                    x2={width - padRight}
+                    y2={yMid}
+                    stroke={stroke}
+                    strokeWidth={1.3}
+                    strokeDasharray="5 4"
+                  />
+                  <text
+                    x={padLeft + 6}
+                    y={labelY}
+                    fontSize="9.5"
+                    fontWeight="700"
+                    fill={stroke}
+                    className="font-mono tabular-nums"
+                  >
+                    {zone.label} {formatAssetPrice(zone.price, currencySymbol)} ({zone.touches}t)
+                  </text>
+                </g>
+              );
+            })}
+
+          {/* Market Trend Moving Averages (EMA 20 & EMA 50) */}
+          {showEma && ema50Points && (
+            <polyline
+              fill="none"
+              stroke="#D97706"
+              strokeWidth="1.6"
+              strokeDasharray="4 3"
+              points={ema50Points}
+            />
+          )}
+          {showEma && ema20Points && (
+            <polyline
+              fill="none"
+              stroke="#0284C7"
+              strokeWidth="1.8"
+              points={ema20Points}
+            />
+          )}
 
           {/* Volume baseline */}
           <line
@@ -424,7 +587,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                         fontWeight="600"
                         fill="#059669"
                       >
-                        TP {currencySymbol}{selectedTrade.takeProfit.toLocaleString()}
+                        TP {formatAssetPrice(selectedTrade.takeProfit, currencySymbol)}
                       </text>
                       <text
                         x={xStart + 4}
@@ -433,7 +596,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                         fontWeight="600"
                         fill="#DC2626"
                       >
-                        SL {currencySymbol}{selectedTrade.stopLoss.toLocaleString()}
+                        SL {formatAssetPrice(selectedTrade.stopLoss, currencySymbol)}
                       </text>
                     </>
                   );
@@ -577,7 +740,101 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             );
           })}
 
-          {/* Clear BUY / SELL Arrows + EXIT Markers */}
+          {/* Price Action Confluence Buy / Sell Markers (Sky PA ▲ / Orange PA ▼) */}
+          {showPaSignals &&
+            visiblePaSignals.map((sig) => {
+              const c = candles[sig.index];
+              if (!c) return null;
+              const x = xForIndex(sig.index);
+              const isBuy = sig.side === 'BUY';
+              const isSelected = activePaSignal?.index === sig.index;
+              const hasSameCandleTrade = visibleTrades.some(
+                (t) =>
+                  t.entryIndex === sig.index &&
+                  ((isBuy && t.side === 'LONG') || (!isBuy && t.side === 'SHORT')),
+              );
+              const paColor = isBuy ? '#0284C7' : '#EA580C';
+
+              if (isBuy) {
+                const offset = hasSameCandleTrade ? 26 : 3;
+                const tipY = Math.min(yForPrice(c.low) + offset, volTop - 22);
+                return (
+                  <g
+                    key={`pa-sig-${sig.index}`}
+                    onClick={() => setSelectedPaSignalIdx(sig.index)}
+                    className="cursor-pointer"
+                  >
+                    <title>{`PA ${sig.side} · ${sig.pattern}: ${sig.reason}`}</title>
+                    <polygon
+                      points={`${x},${tipY} ${x - 4.5},${tipY + 7} ${x + 4.5},${tipY + 7}`}
+                      fill={paColor}
+                      stroke="#FFFFFF"
+                      strokeWidth={0.9}
+                    />
+                    <rect
+                      x={x - 16}
+                      y={tipY + 7}
+                      width={32}
+                      height={12}
+                      rx={3}
+                      fill={paColor}
+                      stroke={isSelected ? '#0F172A' : '#FFFFFF'}
+                      strokeWidth={isSelected ? 1.5 : 0.8}
+                    />
+                    <text
+                      x={x}
+                      y={tipY + 15.5}
+                      textAnchor="middle"
+                      fontSize="7.8"
+                      fontWeight="700"
+                      fill="#FFFFFF"
+                    >
+                      PA ▲
+                    </text>
+                  </g>
+                );
+              }
+
+              const offset = hasSameCandleTrade ? 26 : 3;
+              const tipY = Math.max(yForPrice(c.high) - offset, padTop + 19);
+              return (
+                <g
+                  key={`pa-sig-${sig.index}`}
+                  onClick={() => setSelectedPaSignalIdx(sig.index)}
+                  className="cursor-pointer"
+                >
+                  <title>{`PA ${sig.side} · ${sig.pattern}: ${sig.reason}`}</title>
+                  <polygon
+                    points={`${x},${tipY} ${x - 4.5},${tipY - 7} ${x + 4.5},${tipY - 7}`}
+                    fill={paColor}
+                    stroke="#FFFFFF"
+                    strokeWidth={0.9}
+                  />
+                  <rect
+                    x={x - 16}
+                    y={tipY - 19}
+                    width={32}
+                    height={12}
+                    rx={3}
+                    fill={paColor}
+                    stroke={isSelected ? '#0F172A' : '#FFFFFF'}
+                    strokeWidth={isSelected ? 1.5 : 0.8}
+                  />
+                  <text
+                    x={x}
+                    y={tipY - 10.5}
+                    textAnchor="middle"
+                    fontSize="7.8"
+                    fontWeight="700"
+                    fill="#FFFFFF"
+                  >
+                    PA ▼
+                  </text>
+                </g>
+              );
+            })}
+
+          {/* Clear Strategy A/B BUY / SELL Arrows + EXIT Markers */}
           {visibleTrades.map((trade) => {
             const isSelected = selectedTrade?.id === trade.id;
             const entryVisible =
@@ -748,14 +1005,92 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           Strategy B: Short Trendline Break
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block w-3.5 border-t-2 border-dashed border-[#059669]" />
-          Take-Profit (TP)
+          <span className="inline-block px-1.5 py-0.5 rounded bg-[#0284C7] text-[10px] font-bold text-white leading-none">
+            PA ▲
+          </span>
+          /
+          <span className="inline-block px-1.5 py-0.5 rounded bg-[#EA580C] text-[10px] font-bold text-white leading-none">
+            PA ▼
+          </span>
+          Price Action Signal
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block w-3.5 border-t-2 border-dashed border-[#DC2626]" />
-          Stop-Loss (SL)
+          <span className="inline-block w-3 border-t-2 border-[#0284C7]" />
+          EMA 20
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block w-3 border-t-2 border-dashed border-[#D97706]" />
+          EMA 50
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block w-3 border-t-2 border-dashed border-[#059669]" />
+          Support ({analysis.supports.map((s) => `${s.label} ${formatAssetPrice(s.price, currencySymbol)}`).join(' · ') || '—'})
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block w-3 border-t-2 border-dashed border-[#E11D48]" />
+          Resistance ({analysis.resistances.map((r) => `${r.label} ${formatAssetPrice(r.price, currencySymbol)}`).join(' · ') || '—'})
         </span>
       </div>
+
+      {/* Market Structure & Price Action Confluence Panel */}
+      {visibleCandles.length > 0 && (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong className="text-slate-900">Market Structure Trend:</strong>{' '}
+              <span
+                className={`font-semibold ${
+                  analysis.trendBias === 'Bullish'
+                    ? 'text-sky-700'
+                    : analysis.trendBias === 'Bearish'
+                      ? 'text-orange-700'
+                      : 'text-slate-700'
+                }`}
+              >
+                {analysis.structureLabel}
+              </span>
+            </div>
+            <span className="text-slate-500 font-mono tabular-nums">
+              14-bar ATR: {formatAssetPrice(analysis.atr, currencySymbol)}
+            </span>
+          </div>
+
+          {activePaSignal ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`font-bold ${
+                      activePaSignal.side === 'BUY' ? 'text-sky-700' : 'text-orange-700'
+                    }`}
+                  >
+                    {activePaSignal.side === 'BUY' ? 'PA ▲ BUY' : 'PA ▼ SELL'} · {activePaSignal.pattern}
+                  </span>
+                  <span className="text-slate-500 font-mono tabular-nums">
+                    {activePaSignal.timestamp.slice(0, 16)} · Trend: {activePaSignal.trendAtSignal}
+                  </span>
+                </div>
+                <p className="text-slate-700">{activePaSignal.reason}</p>
+              </div>
+              <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] text-slate-700 shrink-0">
+                <span>
+                  Entry <strong className="text-slate-900">{formatAssetPrice(activePaSignal.price, currencySymbol)}</strong>
+                </span>
+                <span>
+                  SL <strong className="text-rose-700">{formatAssetPrice(activePaSignal.stopLoss, currencySymbol)}</strong>
+                </span>
+                <span>
+                  Target <strong className="text-emerald-700">{formatAssetPrice(activePaSignal.targetPrice, currencySymbol)}</strong>
+                </span>
+              </div>
+            </div>
+          ) : (
+            <p className="text-slate-500 pt-1 border-t border-slate-200">
+              No Price Action BUY/SELL pattern fired in this window — watching Support/Resistance &amp; EMA 20/50 reactions.
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Always-Visible On-Screen Trade Entry Reason Panel */}
       <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5">
@@ -821,12 +1156,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   <li>
                     <strong>Breakout Confirmation:</strong> Candle closed at{' '}
                     <span className="font-mono font-semibold text-slate-900">
-                      {currencySymbol}{selectedTrade.entryPrice.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.entryPrice, currencySymbol)}
                     </span>
                     , breaking above the highest high of the previous{' '}
                     {selectedTrade.meta.lookback} candles (
                     <span className="font-mono">
-                      {currencySymbol}{selectedTrade.meta.prevHighestHigh?.toLocaleString()}
+                      {selectedTrade.meta.prevHighestHigh !== undefined
+                        ? formatAssetPrice(selectedTrade.meta.prevHighestHigh, currencySymbol)
+                        : '—'}
                     </span>
                     ).
                   </li>
@@ -849,15 +1186,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   <li>
                     <strong>1:2 Risk-Reward Plan:</strong> Stop-Loss at candle low (
                     <span className="font-mono text-rose-700">
-                      {currencySymbol}{selectedTrade.stopLoss.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.stopLoss, currencySymbol)}
                     </span>
                     ) · Take-Profit at{' '}
                     <span className="font-mono text-emerald-700">
-                      {currencySymbol}{selectedTrade.takeProfit.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.takeProfit, currencySymbol)}
                     </span>{' '}
                     · Closed at{' '}
                     <span className="font-mono font-semibold">
-                      {currencySymbol}{selectedTrade.exitPrice.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.exitPrice, currencySymbol)}
                     </span>
                     .
                   </li>
@@ -867,11 +1204,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                   <li>
                     <strong>Trendline Breakdown:</strong> Price closed at{' '}
                     <span className="font-mono font-semibold text-slate-900">
-                      {currencySymbol}{selectedTrade.entryPrice.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.entryPrice, currencySymbol)}
                     </span>
                     , breaking below the rising uptrend line (
                     <span className="font-mono">
-                      {currencySymbol}{selectedTrade.meta.trendlineAtEntry?.toLocaleString()}
+                      {selectedTrade.meta.trendlineAtEntry !== undefined
+                        ? formatAssetPrice(selectedTrade.meta.trendlineAtEntry, currencySymbol)
+                        : '—'}
                     </span>
                     ) drawn across the last {selectedTrade.meta.swingLowsUsed?.length ?? 3}{' '}
                     swing lows.
@@ -880,27 +1219,28 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                     <strong>Bearish Candle Confirmation:</strong> Breakdown candle was red
                     (Close{' '}
                     <span className="font-mono">
-                      {currencySymbol}{selectedTrade.entryPrice.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.entryPrice, currencySymbol)}
                     </span>{' '}
                     &lt; Open{' '}
                     <span className="font-mono">
-                      {currencySymbol}
-                      {selectedTrade.meta.entryOpen?.toLocaleString() ?? '—'}
+                      {selectedTrade.meta.entryOpen !== undefined
+                        ? formatAssetPrice(selectedTrade.meta.entryOpen, currencySymbol)
+                        : '—'}
                     </span>
                     ).
                   </li>
                   <li>
                     <strong>1:2 Risk-Reward Plan:</strong> Stop-Loss at recent swing high (
                     <span className="font-mono text-rose-700">
-                      {currencySymbol}{selectedTrade.stopLoss.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.stopLoss, currencySymbol)}
                     </span>
                     ) · Take-Profit at{' '}
                     <span className="font-mono text-emerald-700">
-                      {currencySymbol}{selectedTrade.takeProfit.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.takeProfit, currencySymbol)}
                     </span>{' '}
                     · Closed at{' '}
                     <span className="font-mono font-semibold">
-                      {currencySymbol}{selectedTrade.exitPrice.toLocaleString()}
+                      {formatAssetPrice(selectedTrade.exitPrice, currencySymbol)}
                     </span>
                     .
                   </li>
@@ -917,3 +1257,4 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     </div>
   );
 };
+

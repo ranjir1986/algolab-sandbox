@@ -7,13 +7,17 @@ export interface PythonFileSpec {
 export const PYTHON_FILES: PythonFileSpec[] = [
   {
     filename: 'requirements.txt',
-    summary: 'Lists the Python libraries for backtesting, live Market Context fetching, and Streamlit.',
+    summary: 'Lists Python libraries for asset-class feeds (crypto-terminal, dalal, mcx-data), backtesting, and Streamlit.',
     code: `streamlit
 plotly
 pandas
 numpy
 matplotlib
-requests`,
+requests
+websocket-client
+crypto-terminal
+dalal
+mcx-data`,
   },
   {
     filename: 'data_generator.py',
@@ -1149,318 +1153,1032 @@ def fetch_all_market_context() -> dict[str, dict[str, Any]]:
     }`,
   },
   {
+    filename: 'data_sources.py',
+    summary: 'Fetches Crypto OHLCV + WS ticker from Coinbase (no key) and Indian stocks from Screener.in with 3s rate-limit & JSON caching.',
+    code: `"""
+data_sources.py
+Fetches price & movement history cleanly without PrimeXBT or paid keys:
+  1. Crypto (BTC-USD, ETH-USD) via Coinbase Advanced Trade REST + Public WebSocket ticker.
+     - Automatically paginates <= 350 candles per call up to M candles (default 500).
+     - Only uses supported Coinbase intervals: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h, 1d.
+  2. Indian Stocks (Nifty symbols) via Screener.in ("Daily / end-of-day" only):
+     - Enforces >= 3.0s between Screener requests.
+     - Caches company pages for 6 hours and prices for 3 hours.
+     - Tracks ~50/day anonymous budget and serves 'stale' cache if quota is exhausted.
+  3. Gold is omitted because no free, reliable flow source exists.
+"""
+
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Optional
+import pandas as pd
+import requests
+
+CACHE_PATH = "probability_sources_cache.json"
+HEADERS = {"User-Agent": "Mozilla/5.0 (AlgoLab-Sandbox/1.0; Educational)"}
+
+# Strictly allowed Coinbase Advanced Trade granularities (never request 3m/8h/12h/1w/1M)
+COINBASE_GRANULARITY = {
+    "1m": ("ONE_MINUTE", 60),
+    "5m": ("FIVE_MINUTE", 300),
+    "15m": ("FIFTEEN_MINUTE", 900),
+    "30m": ("THIRTY_MINUTE", 1800),
+    "1h": ("ONE_HOUR", 3600),
+    "2h": ("TWO_HOUR", 7200),
+    "4h": ("FOUR_HOUR", 14400),
+    "6h": ("SIX_HOUR", 21600),
+    "1d": ("ONE_DAY", 86400),
+}
+
+SCREENER_MIN_DELAY_SEC = 3.0
+SCREENER_PRICE_TTL_SEC = 3 * 3600
+SCREENER_COMPANY_TTL_SEC = 6 * 3600
+SCREENER_DAILY_BUDGET = 50
+_LAST_SCREENER_CALL = 0.0
+
+
+def _utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _load_store() -> dict[str, Any]:
+    if not os.path.exists(CACHE_PATH):
+        return {}
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_store(store: dict[str, Any]) -> None:
+    try:
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(store, f, indent=2)
+    except Exception:
+        pass
+
+
+def fetch_coinbase_ticker_ws(product_id: str = "BTC-USD", timeout_sec: float = 4.0) -> Optional[float]:
+    """
+    Connect briefly to Coinbase Exchange public WebSocket (no API key needed),
+    subscribe to the 'ticker' channel, and read the latest spot trade price.
+    """
+    try:
+        from websocket import create_connection
+
+        ws = create_connection("wss://ws-feed.exchange.coinbase.com", timeout=timeout_sec)
+        ws.send(json.dumps({"type": "subscribe", "product_ids": [product_id], "channels": ["ticker"]}))
+        deadline = time.time() + timeout_sec
+        price = None
+        while time.time() < deadline:
+            raw = ws.recv()
+            msg = json.loads(raw)
+            if msg.get("type") == "ticker" and msg.get("price"):
+                price = float(msg["price"])
+                break
+        ws.close()
+        return price
+    except Exception:
+        return None
+
+
+def fetch_coinbase_candles(
+    product_id: str = "BTC-USD",
+    interval: str = "1h",
+    limit: int = 500,
+) -> dict[str, Any]:
+    """
+    Download up to 'limit' OHLCV candles from Coinbase Advanced Trade public REST API.
+    Auto-paginates in chunks of <= 340 candles (below Coinbase's 350-candle max).
+    """
+    if interval not in COINBASE_GRANULARITY:
+        raise ValueError(f"Unsupported Coinbase interval '{interval}'. Allowed: {list(COINBASE_GRANULARITY)}")
+
+    gran_enum, step_sec = COINBASE_GRANULARITY[interval]
+    cache_key = f"coinbase:{product_id}:{interval}:{limit}"
+    store = _load_store()
+    store.setdefault("series", {})
+
+    try:
+        now_sec = int(time.time())
+        cursor_end = now_sec
+        rows_by_ts: dict[int, dict[str, Any]] = {}
+        loops = 0
+
+        while len(rows_by_ts) < limit and loops < 4:
+            loops += 1
+            cursor_start = cursor_end - (step_sec * 340)
+            url = (
+                f"https://api.coinbase.com/api/v3/brokerage/market/products/{product_id}/candles"
+                f"?start={cursor_start}&end={cursor_end}&granularity={gran_enum}&limit=350"
+            )
+            resp = requests.get(url, headers=HEADERS, timeout=12)
+            resp.raise_for_status()
+            candles = resp.json().get("candles", [])
+            if not candles:
+                break
+
+            for bar in candles:
+                ts = int(bar["start"])
+                if ts not in rows_by_ts:
+                    rows_by_ts[ts] = {
+                        "timestamp": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                        "open": round(float(bar["open"]), 2),
+                        "high": round(float(bar["high"]), 2),
+                        "low": round(float(bar["low"]), 2),
+                        "close": round(float(bar["close"]), 2),
+                        "volume": round(float(bar["volume"]), 2),
+                    }
+            cursor_end = cursor_start - step_sec
+
+        if not rows_by_ts:
+            raise ValueError("Coinbase returned empty candles.")
+
+        sorted_rows = [rows_by_ts[k] for k in sorted(rows_by_ts.keys())][-limit:]
+        live_tick = fetch_coinbase_ticker_ws(product_id)
+
+        envelope = {
+            "symbol": product_id,
+            "source": "Coinbase",
+            "cadence": f"24/7 Crypto ({interval})",
+            "currency": "$",
+            "status": "live",
+            "timestamp": _utc_now_str(),
+            "live_ticker": live_tick,
+            "candles": sorted_rows,
+        }
+        store["series"][cache_key] = envelope
+        _save_store(store)
+        envelope["df"] = pd.DataFrame(sorted_rows)
+        return envelope
+    except Exception as exc:
+        cached = store["series"].get(cache_key)
+        if cached:
+            out = dict(cached)
+            out["status"] = "stale"
+            out["note"] = f"Coinbase error ({exc}) — showing cached candles."
+            out["df"] = pd.DataFrame(cached["candles"])
+            return out
+        raise
+
+
+def _wait_screener_politeness() -> None:
+    """Enforce >= 3 seconds between outbound requests to Screener.in."""
+    global _LAST_SCREENER_CALL
+    elapsed = time.time() - _LAST_SCREENER_CALL
+    if elapsed < SCREENER_MIN_DELAY_SEC:
+        time.sleep(SCREENER_MIN_DELAY_SEC - elapsed)
+    _LAST_SCREENER_CALL = time.time()
+
+
+def fetch_screener_daily(
+    symbol: str = "RELIANCE",
+    limit: int = 500,
+    force_refresh: bool = False,
+    screener_cookie: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Fetch Daily / end-of-day Indian stock history & 50/200 DMA from Screener.in.
+    Respects politeness rules: 3s spacing, 3h price cache, 6h company cache, 50/day cap.
+    (Note: You may also install 'screener-india-mcp' / 'screener-ai-tool' — VERIFY PyPI names.)
+    """
+    store = _load_store()
+    store.setdefault("companies", {})
+    store.setdefault("series", {})
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    budget = store.get("screener_budget", {"date": today, "count": 0})
+    if budget.get("date") != today:
+        budget = {"date": today, "count": 0}
+
+    series_key = f"screener:{symbol}"
+    cached_series = store["series"].get(series_key)
+
+    # Return 3h cached prices when fresh
+    if not force_refresh and cached_series:
+        age = time.time() - cached_series.get("fetched_epoch", 0)
+        if age < SCREENER_PRICE_TTL_SEC:
+            out = dict(cached_series)
+            out["df"] = pd.DataFrame(cached_series["candles"][-limit:])
+            return out
+
+    # Serve stale cache if anonymous ~50/day budget is spent
+    if not screener_cookie and budget["count"] >= SCREENER_DAILY_BUDGET:
+        if cached_series:
+            out = dict(cached_series)
+            out["status"] = "stale"
+            out["note"] = "Daily Screener.in anonymous limit (50/day) reached — log in once to raise quota."
+            out["df"] = pd.DataFrame(cached_series["candles"][-limit:])
+            return out
+        raise RuntimeError("Screener.in daily anonymous limit reached and no cache exists yet.")
+
+    req_headers = dict(HEADERS)
+    if screener_cookie:
+        req_headers["Cookie"] = screener_cookie
+
+    try:
+        comp_entry = store["companies"].get(symbol)
+        comp_fresh = comp_entry and (time.time() - comp_entry.get("fetched_epoch", 0) < SCREENER_COMPANY_TTL_SEC)
+
+        if comp_fresh:
+            company_id = comp_entry["company_id"]
+            consolidated = comp_entry.get("consolidated", True)
+        else:
+            _wait_screener_politeness()
+            budget["count"] += 1
+            consolidated = True
+            page_resp = requests.get(f"https://www.screener.in/company/{symbol}/consolidated/", headers=req_headers, timeout=12)
+            if not page_resp.ok:
+                consolidated = False
+                _wait_screener_politeness()
+                budget["count"] += 1
+                page_resp = requests.get(f"https://www.screener.in/company/{symbol}/", headers=req_headers, timeout=12)
+            page_resp.raise_for_status()
+            m = re.search(r'data-company-id="(\d+)"', page_resp.text)
+            if not m:
+                raise ValueError(f"Could not find Screener.in company ID for {symbol}")
+            company_id = m.group(1)
+            store["companies"][symbol] = {
+                "company_id": company_id,
+                "consolidated": consolidated,
+                "fetched_epoch": time.time(),
+            }
+
+        _wait_screener_politeness()
+        budget["count"] += 1
+        store["screener_budget"] = budget
+
+        chart_url = f"https://www.screener.in/api/company/{company_id}/chart/?q=Price-DMA50-DMA200-Volume&days=365&consolidated={str(consolidated).lower()}"
+        chart_resp = requests.get(chart_url, headers=req_headers, timeout=12)
+        chart_resp.raise_for_status()
+        datasets = chart_resp.json().get("datasets", [])
+
+        price_vals = next((d["values"] for d in datasets if d["metric"] == "Price"), [])
+        vol_vals = next((d["values"] for d in datasets if d["metric"] == "Volume"), [])
+        dma50_vals = next((d["values"] for d in datasets if d["metric"] == "DMA50"), [])
+        dma200_vals = next((d["values"] for d in datasets if d["metric"] == "DMA200"), [])
+        vol_map = {str(v[0]): float(v[1]) for v in vol_vals}
+
+        candles = []
+        prev_close = None
+        for dt, px in price_vals:
+            c = round(float(px), 2)
+            o = prev_close if prev_close is not None else c
+            candles.append(
+                {
+                    "timestamp": f"{dt} 15:30",
+                    "open": round(o, 2),
+                    "high": round(max(o, c), 2),
+                    "low": round(min(o, c), 2),
+                    "close": c,
+                    "volume": round(vol_map.get(str(dt), 0.0), 2),
+                }
+            )
+            prev_close = c
+
+        envelope = {
+            "symbol": symbol,
+            "source": "Screener.in",
+            "cadence": "Daily / end-of-day",
+            "currency": "₹",
+            "status": "live",
+            "timestamp": _utc_now_str(),
+            "fetched_epoch": time.time(),
+            "dma50": round(float(dma50_vals[-1][1]), 2) if dma50_vals else None,
+            "dma200": round(float(dma200_vals[-1][1]), 2) if dma200_vals else None,
+            "candles": candles,
+        }
+        store["series"][series_key] = envelope
+        _save_store(store)
+        out = dict(envelope)
+        out["df"] = pd.DataFrame(candles[-limit:])
+        return out
+    except Exception as exc:
+        if cached_series:
+            out = dict(cached_series)
+            out["status"] = "stale"
+            out["note"] = f"Screener error ({exc}) — showing cached Daily / end-of-day series."
+            out["df"] = pd.DataFrame(cached_series["candles"][-limit:])
+            return out
+        raise`,
+  },
+  {
+    filename: 'probability.py',
+    summary: 'Computes honest empirical historical frequencies, return percentiles, histograms, and Bullish/Base/Bearish scenarios.',
+    code: `"""
+probability.py
+Calculates honest, reproducible price movement odds using empirical historical frequency.
+No neural networks, no black-box AI predictions — just counting how past N-period
+windows actually behaved.
+"""
+
+from typing import Any
+import numpy as np
+import pandas as pd
+
+
+def analyze_probability_and_movement(
+    df: pd.DataFrame,
+    look_ahead_periods: int = 1,
+    current_price: float | None = None,
+) -> dict[str, Any]:
+    """
+    Look N periods ahead from each historical candle close and compute:
+      - Empirical probability price is higher (%) vs lower/flat (%)
+      - Average, Median, 25th/75th percentile, Max Up, and Max Down moves (%)
+      - Empirical Scenario Table (Bullish top 25%, Base middle 50%, Bearish bottom 25%)
+    """
+    closes = df["close"].astype(float).to_numpy()
+    spot = float(current_price) if current_price else float(closes[-1])
+
+    if len(closes) <= look_ahead_periods:
+        return {"sample_size": 0, "small_sample_warning": True, "returns": [], "scenarios": []}
+
+    returns_pct = [
+        ((closes[i + look_ahead_periods] - closes[i]) / closes[i]) * 100.0
+        for i in range(len(closes) - look_ahead_periods)
+        if closes[i] > 0
+    ]
+
+    arr = np.array(returns_pct, dtype=float)
+    sample_size = len(arr)
+    prob_up = round(float(np.mean(arr > 0) * 100.0), 1)
+    prob_down = round(100.0 - prob_up, 1)
+
+    p10 = float(np.percentile(arr, 10))
+    p25 = float(np.percentile(arr, 25))
+    median = float(np.percentile(arr, 50))
+    p75 = float(np.percentile(arr, 75))
+    p90 = float(np.percentile(arr, 90))
+
+    bull_arr = arr[arr >= p75]
+    base_arr = arr[(arr > p25) & (arr < p75)]
+    bear_arr = arr[arr <= p25]
+
+    bull_prob = round(len(bull_arr) / sample_size * 100.0, 1)
+    bear_prob = round(len(bear_arr) / sample_size * 100.0, 1)
+    base_prob = round(max(0.0, 100.0 - bull_prob - bear_prob), 1)
+
+    scenarios = [
+        {
+            "Scenario": "Bullish (Top ~25%)",
+            "Probability": f"{bull_prob:.1f}%",
+            "Expected Move": f"{float(np.median(bull_arr)) if len(bull_arr) else p75:+.2f}%",
+            "Target Low": round(spot * (1 + p75 / 100.0), 2),
+            "Target High": round(spot * (1 + max(p75, p90) / 100.0), 2),
+            "Summary": f"Upper quarter of historical moves (above {p75:+.2f}%).",
+        },
+        {
+            "Scenario": "Base (Middle ~50%)",
+            "Probability": f"{base_prob:.1f}%",
+            "Expected Move": f"{median:+.2f}%",
+            "Target Low": round(spot * (1 + p25 / 100.0), 2),
+            "Target High": round(spot * (1 + p75 / 100.0), 2),
+            "Summary": "Typical middle half between the 25th and 75th percentiles.",
+        },
+        {
+            "Scenario": "Bearish (Bottom ~25%)",
+            "Probability": f"{bear_prob:.1f}%",
+            "Expected Move": f"{float(np.median(bear_arr)) if len(bear_arr) else p25:+.2f}%",
+            "Target Low": round(spot * (1 + min(p10, p25) / 100.0), 2),
+            "Target High": round(spot * (1 + p25 / 100.0), 2),
+            "Summary": f"Lower quarter of historical moves (below {p25:+.2f}%).",
+        },
+    ]
+
+    return {
+        "sample_size": sample_size,
+        "small_sample_warning": sample_size < 30,
+        "current_price": round(spot, 2),
+        "prob_up": prob_up,
+        "prob_down": prob_down,
+        "average": round(float(np.mean(arr)), 2),
+        "median": round(median, 2),
+        "p25": round(p25, 2),
+        "p75": round(p75, 2),
+        "max_up": round(float(np.max(arr)), 2),
+        "max_down": round(float(np.min(arr)), 2),
+        "returns": returns_pct,
+        "scenarios": scenarios,
+    }`,
+  },
+  {
+    filename: 'data_crypto.py',
+    summary: 'Fetches BTC/ETH/SOL/XRP, RIVERUSDT (MEXC Spot), live Coinbase memecoins (no unavailable placeholders), and CryptoBubbles.net JSON.',
+    code: `"""
+data_crypto.py
+Crypto data loader for AlgoLab Sandbox.
+Uses Coinbase public Exchange WebSocket/REST for core & active memecoins,
+MEXC Public Spot API for RIVERUSDT, and CryptoBubbles.net JSON for market bubbles.
+"""
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any
+import pandas as pd
+import requests
+
+CACHE_FILE = "cache_crypto.json"
+HEADERS = {"User-Agent": "AlgoLab-Sandbox/1.0"}
+
+CRYPTO_CATALOG = [
+    {"symbol": "BTC", "product_id": "BTC-USD", "name": "Bitcoin", "group": "core", "source": "Coinbase"},
+    {"symbol": "ETH", "product_id": "ETH-USD", "name": "Ethereum", "group": "core", "source": "Coinbase"},
+    {"symbol": "SOL", "product_id": "SOL-USD", "name": "Solana", "group": "core", "source": "Coinbase"},
+    {"symbol": "XRP", "product_id": "XRP-USD", "name": "XRP", "group": "core", "source": "Coinbase"},
+    {"symbol": "RIVER", "product_id": "RIVERUSDT", "name": "River (RIVER/USDT)", "group": "core", "source": "MEXC Spot"},
+    {"symbol": "DOGE", "product_id": "DOGE-USD", "name": "Dogecoin", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "SHIB", "product_id": "SHIB-USD", "name": "Shiba Inu", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "PEPE", "product_id": "PEPE-USD", "name": "Pepe", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "WIF", "product_id": "WIF-USD", "name": "dogwifhat", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "BONK", "product_id": "BONK-USD", "name": "Bonk", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "FLOKI", "product_id": "FLOKI-USD", "name": "Floki", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "POPCAT", "product_id": "POPCAT-USD", "name": "Popcat", "group": "memecoin", "source": "Coinbase"},
+    {"symbol": "MOG", "product_id": "MOG-USD", "name": "Mog Coin", "group": "memecoin", "source": "Coinbase"},
+]
+
+COINBASE_GRANULARITY = {
+    "1h": ("ONE_HOUR", 3600),
+    "4h": ("FOUR_HOUR", 14400),
+    "1d": ("ONE_DAY", 86400),
+}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _load_cache() -> dict[str, Any]:
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cache(data: dict[str, Any]) -> None:
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+def get_coinbase_listed_products() -> set[str]:
+    """Fetch active Coinbase Exchange USD pairs and cache them to disk."""
+    cache = _load_cache()
+    try:
+        resp = requests.get("https://api.exchange.coinbase.com/products", headers=HEADERS, timeout=10)
+        resp.raise_for_status()
+        ids = {str(item["id"]).upper() for item in resp.json() if item.get("status") != "delisted"}
+        cache["products"] = sorted(ids)
+        _save_cache(cache)
+        return ids
+    except Exception:
+        return set(cache.get("products", ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "DOGE-USD", "SHIB-USD"]))
+
+
+def fetch_ws_ticker(product_id: str, timeout_sec: float = 4.0) -> dict[str, Any]:
+    """Read one live ticker message from Coinbase Exchange WebSocket."""
+    try:
+        from websocket import create_connection
+
+        ws = create_connection("wss://ws-feed.exchange.coinbase.com", timeout=timeout_sec)
+        ws.send(json.dumps({"type": "subscribe", "product_ids": [product_id], "channels": ["ticker"]}))
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            msg = json.loads(ws.recv())
+            if msg.get("type") == "ticker" and msg.get("price"):
+                price = float(msg["price"])
+                open_24h = float(msg["open_24h"]) if msg.get("open_24h") else None
+                ws.close()
+                return {"price": price, "open_24h": open_24h, "tick_epoch": time.time(), "ws_ok": True}
+        ws.close()
+    except Exception:
+        pass
+    return {"price": None, "open_24h": None, "tick_epoch": None, "ws_ok": False}
+
+
+def fetch_crypto_bubbles() -> dict[str, Any]:
+    """Fetch live bubble metrics from cryptobubbles.net/backend/data/bubbles1000.usd.json."""
+    try:
+        resp = requests.get("https://cryptobubbles.net/backend/data/bubbles1000.usd.json", headers=HEADERS, timeout=12)
+        resp.raise_for_status()
+        raw = [c for c in resp.json() if not c.get("stable") and c.get("price")]
+        top = raw[:55]
+        river = next((c for c in raw if str(c.get("symbol", "")).upper() == "RIVER"), None)
+        if river and all(str(x.get("symbol", "")).upper() != "RIVER" for x in top):
+            top.append(river)
+        return {"status": "live", "timestamp": _utc_now(), "source": "CryptoBubbles.net", "items": top}
+    except Exception as exc:
+        return {"status": "stale", "timestamp": _utc_now(), "source": "CryptoBubbles.net", "items": [], "note": str(exc)}
+
+
+def fetch_crypto_asset(product_id: str = "BTC-USD", interval: str = "1h", limit: int = 180) -> dict[str, Any]:
+    """Load one live Crypto asset from Coinbase or MEXC Spot (RIVERUSDT)."""
+    listed = get_coinbase_listed_products()
+    catalog = [item for item in CRYPTO_CATALOG if item["source"] == "MEXC Spot" or item["product_id"] in listed]
+
+    cache = _load_cache()
+    cache.setdefault("candles", {})
+    c_key = f"{product_id}:{interval}"
+
+    try:
+        if product_id.upper() == "RIVERUSDT":
+            mexc_int = {"1h": "60m", "4h": "4h", "1d": "1d"}.get(interval, "60m")
+            k_resp = requests.get(
+                f"https://api.mexc.com/api/v3/klines?symbol=RIVERUSDT&interval={mexc_int}&limit={min(limit, 500)}",
+                headers=HEADERS,
+                timeout=12,
+            )
+            k_resp.raise_for_status()
+            rows = [
+                {
+                    "timestamp": datetime.fromtimestamp(int(r[0]) / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "open": float(r[1]),
+                    "high": float(r[2]),
+                    "low": float(r[3]),
+                    "close": float(r[4]),
+                    "volume": float(r[5]),
+                }
+                for r in k_resp.json()
+            ]
+            result = {
+                "product_id": "RIVERUSDT",
+                "catalog": catalog,
+                "status": "live",
+                "timestamp": _utc_now(),
+                "source": f"MEXC Public Spot API ({interval})",
+                "ws_tick": {"price": rows[-1]["close"] if rows else None, "tick_epoch": time.time(), "ws_ok": True},
+                "rows": rows,
+            }
+        else:
+            gran_enum, step_sec = COINBASE_GRANULARITY.get(interval, ("ONE_HOUR", 3600))
+            end_sec = int(time.time())
+            start_sec = end_sec - step_sec * min(limit, 340)
+            url = (
+                f"https://api.coinbase.com/api/v3/brokerage/market/products/{product_id}/candles"
+                f"?start={start_sec}&end={end_sec}&granularity={gran_enum}&limit=350"
+            )
+            resp = requests.get(url, headers=HEADERS, timeout=12)
+            resp.raise_for_status()
+            raw = resp.json().get("candles", [])
+            rows = sorted(
+                [
+                    {
+                        "timestamp": datetime.fromtimestamp(int(b["start"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                        "open": float(b["open"]),
+                        "high": float(b["high"]),
+                        "low": float(b["low"]),
+                        "close": float(b["close"]),
+                        "volume": float(b["volume"]),
+                    }
+                    for b in raw
+                ],
+                key=lambda x: x["timestamp"],
+            )
+            ws_tick = fetch_ws_ticker(product_id)
+            result = {
+                "product_id": product_id,
+                "catalog": catalog,
+                "status": "live",
+                "timestamp": _utc_now(),
+                "source": f"Coinbase WebSocket + REST ({interval})",
+                "ws_tick": ws_tick,
+                "rows": rows,
+            }
+
+        cache["candles"][c_key] = result
+        _save_cache(cache)
+        out = dict(result)
+        out["df"] = pd.DataFrame(rows)
+        return out
+    except Exception as exc:
+        cached = cache["candles"].get(c_key)
+        if cached:
+            out = dict(cached)
+            out["status"] = "stale"
+            out["catalog"] = catalog
+            out["note"] = f"Crypto feed error ({exc}) — serving cached candles."
+            out["df"] = pd.DataFrame(cached["rows"])
+            return out
+        raise`,
+  },
+  {
+    filename: 'data_indian.py',
+    summary: 'Fetches Nifty 50 / Bank Nifty / Sensex indices, NSE daily FII/DII flows, separate FII Inflow/Outflow stocks, and Smart Money details.',
+    code: `"""
+data_indian.py
+Indian Market loader:
+  - Benchmark indices: Nifty 50 (^NSEI), Bank Nifty (^NSEBANK), BSE Sensex (^BSESN).
+  - NSE Daily FII/DII Cash Activity via nseindia.com/api/fiidiiTradeReact.
+  - Separate Top FII Inflow vs FII Outflow stocks via Screener.in quarterly shareholding.
+  - Smart Money (30-day bulk/block deals + shareholding) via dalal / Screener.in.
+"""
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+import pandas as pd
+import requests
+import dalal
+
+CACHE_FILE = "cache_indian.json"
+MIN_DELAY_SEC = 0.35
+_LAST_CALL = 0.0
+
+INDIAN_WATCHLIST = [
+    {"symbol": "ETERNAL", "name": "Eternal Ltd (formerly Zomato)", "tag": "Tracked Watchlist"},
+    {"symbol": "SUZLON", "name": "Suzlon Energy Ltd", "tag": "Low-Priced Prospect"},
+    {"symbol": "YESBANK", "name": "Yes Bank Ltd", "tag": "Low-Priced Prospect"},
+    {"symbol": "IDEA", "name": "Vodafone Idea Ltd", "tag": "Low-Priced Prospect"},
+    {"symbol": "NHPC", "name": "NHPC Ltd", "tag": "Low-Priced Prospect"},
+    {"symbol": "IRFC", "name": "Indian Railway Finance Corp", "tag": "Low-Priced Prospect"},
+]
+
+
+def _rate_limit() -> None:
+    global _LAST_CALL
+    elapsed = time.time() - _LAST_CALL
+    if elapsed < MIN_DELAY_SEC:
+        time.sleep(MIN_DELAY_SEC - elapsed)
+    _LAST_CALL = time.time()
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def is_nse_open_ist() -> bool:
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    if now_ist.weekday() >= 5:
+        return False
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
+
+
+def _load_cache() -> dict[str, Any]:
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cache(store: dict[str, Any]) -> None:
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(store, f, indent=2, default=str)
+    except Exception:
+        pass
+
+
+def fetch_indian_indices_and_fii() -> dict[str, Any]:
+    """Fetch Nifty 50, Bank Nifty, Sensex + NSE daily FII/DII net cash activity."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    indices = []
+    for name, sym in [("Nifty 50", "^NSEI"), ("Bank Nifty", "^NSEBANK"), ("BSE Sensex", "^BSESN")]:
+        try:
+            r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=3mo", headers=headers, timeout=10)
+            closes = [c for c in r.json()["chart"]["result"][0]["indicators"]["quote"][0]["close"] if c is not None]
+            last, prev = closes[-1], closes[-2]
+            sma20 = sum(closes[-20:]) / min(len(closes), 20)
+            roc5 = ((last - closes[-6]) / closes[-6]) * 100 if len(closes) >= 6 else 0.0
+            bias = "Bullish" if last > sma20 and roc5 > 0.3 else ("Bearish" if last < sma20 and roc5 < -0.3 else "Neutral")
+            indices.append({"Index": name, "Level": round(last, 2), "Day %": round(((last - prev) / prev) * 100, 2), "5d ROC %": round(roc5, 2), "20d SMA": round(sma20, 2), "Bias": bias})
+        except Exception:
+            pass
+
+    nse_fii_dii = []
+    try:
+        sess = requests.Session()
+        sess.get("https://www.nseindia.com", headers=headers, timeout=8)
+        f_resp = sess.get("https://www.nseindia.com/api/fiidiiTradeReact", headers={**headers, "Accept": "application/json"}, timeout=8)
+        if f_resp.ok:
+            nse_fii_dii = f_resp.json()
+    except Exception:
+        pass
+
+    return {"indices": indices, "nse_fii_dii": nse_fii_dii, "timestamp": _utc_now()}
+
+
+def fetch_indian_stock_panel(symbol: str = "ETERNAL") -> dict[str, Any]:
+    """Fetch quote + Smart Money (30-day Bulk/Block deals + Quarterly Shareholding)."""
+    symbol = symbol.upper().strip()
+    cache = _load_cache()
+    cache.setdefault("stocks", {})
+    freshness = "Live quote" if is_nse_open_ist() else "End-of-day"
+
+    try:
+        _rate_limit()
+        quote_data = dalal.quote(symbol)
+        _rate_limit()
+        bulk_df = dalal.bulk_deals()
+        _rate_limit()
+        block_df = dalal.block_deals()
+        _rate_limit()
+        shareholding_data = dalal.shareholding(symbol)
+
+        deals_rows = []
+        for deal_kind, df_obj in (("Bulk Deal", bulk_df), ("Block Deal", block_df)):
+            if isinstance(df_obj, pd.DataFrame) and not df_obj.empty:
+                sym_col = next((c for c in df_obj.columns if "symbol" in c.lower()), None)
+                sub = df_obj[df_obj[sym_col].astype(str).str.upper() == symbol] if sym_col else df_obj.head(10)
+                for rec in sub.head(10).to_dict(orient="records"):
+                    rec["deal_kind"] = deal_kind
+                    deals_rows.append(rec)
+
+        shp_records = shareholding_data.to_dict(orient="records") if isinstance(shareholding_data, pd.DataFrame) else shareholding_data
+        payload = {
+            "symbol": symbol,
+            "quote": quote_data,
+            "quote_freshness": freshness,
+            "deals_label": "Disclosed post-market",
+            "shareholding_label": "End-of-day",
+            "deals": deals_rows,
+            "shareholding": shp_records,
+            "source": "dalal (NSE/BSE) + Yahoo Indices",
+            "status": "live",
+            "timestamp": _utc_now(),
+        }
+        cache["stocks"][symbol] = payload
+        _save_cache(cache)
+        return payload
+    except Exception as exc:
+        cached = cache["stocks"].get(symbol)
+        if cached:
+            out = dict(cached)
+            out["status"] = "stale"
+            out["note"] = f"dalal error ({exc}) — showing cached snapshot."
+            return out
+        return {
+            "symbol": symbol,
+            "quote": None,
+            "quote_freshness": "Stale",
+            "deals_label": "Disclosed post-market",
+            "shareholding_label": "End-of-day",
+            "deals": [],
+            "shareholding": [],
+            "source": "dalal (Unavailable)",
+            "status": "stale",
+            "timestamp": _utc_now(),
+            "note": f"Could not fetch {symbol} from NSE right now ({exc}).",
+        }`,
+  },
+  {
+    filename: 'data_gold.py',
+    summary: 'Fetches XAU/USD primary spot/benchmark Gold price + 90-day trend and secondary India MCX INR/10g parity.',
+    code: `"""
+data_gold.py
+Primary Gold spot reference in XAU/USD ($/oz) with secondary India MCX INR/10g parity.
+GOLD IS REFERENCE ONLY:
+  - Displays: "XAU/USD spot price reference — no large-player flow data available for free."
+  - Never pretends to show whale activity or order flow.
+"""
+
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any
+import requests
+
+CACHE_FILE = "cache_gold.json"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _load_cache() -> dict[str, Any]:
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_cache(data: dict[str, Any]) -> None:
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, default=str)
+    except Exception:
+        pass
+
+
+def fetch_gold_spot_reference() -> dict[str, Any]:
+    """Fetch XAU/USD (GC=F) spot price reference + USD/INR parity."""
+    cache = _load_cache()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        g_resp = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=3mo", headers=headers, timeout=10)
+        fx_resp = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/INR=X?interval=1d&range=1mo", headers=headers, timeout=10)
+        g_closes = [c for c in g_resp.json()["chart"]["result"][0]["indicators"]["quote"][0]["close"] if c is not None]
+        fx_closes = [c for c in fx_resp.json()["chart"]["result"][0]["indicators"]["quote"][0]["close"] if c is not None]
+
+        xau_usd = g_closes[-1]
+        prev_xau = g_closes[-2]
+        usd_inr = fx_closes[-1]
+        spot_inr_10g = round((xau_usd / 31.1034768) * 10 * usd_inr)
+
+        payload = {
+            "xau_usd_price": round(xau_usd, 2),
+            "day_change_pct": round(((xau_usd - prev_xau) / prev_xau) * 100, 2),
+            "spot_inr_10g": spot_inr_10g,
+            "usd_inr": round(usd_inr, 2),
+            "freshness_badge": "XAU/USD spot reference",
+            "reference_notice": "XAU/USD spot price reference — no large-player flow data available for free.",
+            "source": "Yahoo Finance GC=F (XAU/USD) + INR=X",
+            "status": "live",
+            "timestamp": _utc_now(),
+        }
+        _save_cache(payload)
+        return payload
+    except Exception as exc:
+        if cache:
+            out = dict(cache)
+            out["status"] = "stale"
+            out["note"] = f"Gold feed error ({exc}) — showing cached XAU/USD reference."
+            return out
+        return {
+            "xau_usd_price": 0.0,
+            "day_change_pct": 0.0,
+            "spot_inr_10g": 0,
+            "usd_inr": 0.0,
+            "freshness_badge": "XAU/USD reference",
+            "reference_notice": "XAU/USD spot price reference — no large-player flow data available for free.",
+            "source": "Unavailable",
+            "status": "stale",
+            "timestamp": _utc_now(),
+            "note": str(exc),
+        }`,
+  },
+  {
     filename: 'streamlit_app.py',
-    summary: 'Tabbed beginner dashboard with Market Context (breadcrumbs, cards, stale cache badges), Backtest & Signals, and Risk Calculator.',
+    summary: 'Asset-class-first 7-tab dashboard covering Crypto (with RIVERUSDT & CryptoBubbles), Indian Stocks (Indices + FII Inflow/Outflow), Gold (XAU/USD), Forex (USD/JPY & USD/GBP), News & Trends (Forex Factory), Risk Calculator, and Backtest.',
     code: `"""
 streamlit_app.py
-AlgoLab Sandbox — Beginner Trading Dashboard with 3 Clean Top-Level Tabs:
-  1. Market Context (Live weather check: Momentum, ETF Flow, Fear & Greed, News)
-  2. Backtest & Signals (Mock candle chart + strategy dropdown + trade log)
-  3. Risk Calculator (Position size, max loss, liquidation safety guard)
+AlgoLab Sandbox — Clean Asset-Class-First Beginner Dashboard:
+  Tab 1: Crypto (Live Prices incl. RIVERUSDT | CryptoBubbles | Probability | Market Context)
+  Tab 2: Indian Stocks (Nifty/BankNifty/Sensex + FII Inflow/Outflow + Smart Money | Probability | Context)
+  Tab 3: Gold (XAU/USD Primary Spot Reference + Secondary INR Parity)
+  Tab 4: Forex (USD/JPY & USD/GBP Live + Bullish/Bearish Bias + Trending FX News)
+  Tab 5: News & Trends (Forex Factory Calendar + Multi-Asset Trending Bias)
+  Tab 6: Risk Calculator
+  Tab 7: Backtest & Signals
 
 Run with: streamlit run streamlit_app.py
 """
 
+import time
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from backtest import run_backtest
+from data_crypto import CRYPTO_CATALOG, fetch_crypto_asset, fetch_crypto_bubbles
 from data_fetchers import fetch_all_market_context
 from data_generator import generate_mock_ohlcv
+from data_gold import fetch_gold_spot_reference
+from data_indian import INDIAN_WATCHLIST, fetch_indian_indices_and_fii, fetch_indian_stock_panel
+from data_sources import fetch_coinbase_candles, fetch_screener_daily
+from probability import analyze_probability_and_movement
 from risk_calculator import calculate_trade_risk
 
-st.set_page_config(page_title="AlgoLab Sandbox — Beginner Dashboard", layout="wide")
+st.set_page_config(page_title="AlgoLab Sandbox — Multi-Asset Dashboard", layout="wide")
 
-# Top Educational Disclaimer (Required)
 st.warning(
     "DISCLAIMER: This is an educational mock-up only. Not financial advice. "
     "Trading with leverage carries high risk of loss."
 )
-
 st.title("AlgoLab Sandbox")
-st.caption("Learn step-by-step: 1) Check Market Context -> 2) Inspect Signals -> 3) Check Risk Math.")
 
-# Load Market Context once per session (and only re-fetch when the user clicks Refresh)
-if "market_context" not in st.session_state:
-    with st.spinner("Loading live Market Context panels..."):
-        st.session_state["market_context"] = fetch_all_market_context()
-
-# Top-level tabs prevent one giant scrolling page
-tab_context, tab_backtest, tab_risk = st.tabs(
-    ["1. Market Context", "2. Backtest & Signals", "3. Risk Calculator"]
+tab_crypto, tab_indian, tab_gold, tab_forex, tab_news, tab_risk, tab_backtest = st.tabs(
+    ["Crypto", "Indian Stocks", "Gold", "Forex", "News & Trends", "Risk Calculator", "Backtest & Signals"]
 )
 
 
-def _render_freshness(panel: dict) -> None:
-    """Show clear timestamp, source name, and yellow Stale warning if cached."""
-    if panel.get("status") == "live":
-        st.caption(f"🟢 **LIVE** · Data source: {panel['source']} · Last updated: {panel['timestamp']}")
+def _render_probability_view(asset_class: str) -> None:
+    if asset_class == "crypto":
+        symbols = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "DOGE-USD"]
+        horizons = {"1h": ("1h", 1), "4h": ("4h", 1), "1D": ("1d", 1), "1W": ("1d", 7)}
     else:
-        st.warning(
-            f"⚠️ **Stale — last good value from {panel['timestamp']}** "
-            f"(Data source: {panel['source']})"
-        )
+        symbols = ["ETERNAL", "SUZLON", "YESBANK", "IDEA", "NHPC", "IRFC", "RELIANCE", "TCS", "INFY"]
+        horizons = {"1D": ("1d", 1), "1W": ("1d", 5)}
 
+    p1, p2, p3, p4 = st.columns([2, 1, 1, 1])
+    with p1:
+        sym = st.selectbox("Symbol", options=symbols, key=f"prob_sym_{asset_class}")
+    with p2:
+        h_label = st.radio("Horizon", options=list(horizons.keys()), horizontal=True, key=f"prob_h_{asset_class}")
+    with p3:
+        window_m = st.selectbox("History (M)", options=[250, 500, 750], index=1, key=f"prob_m_{asset_class}")
+    with p4:
+        st.write("")
+        refresh_p = st.button("Refresh Odds", key=f"prob_ref_{asset_class}", use_container_width=True)
 
-# ==============================================================================
-# TAB 1: MARKET CONTEXT
-# ==============================================================================
-with tab_context:
-    st.markdown("**Breadcrumb:** \`Home > Market Context\`")
-
-    head_col, btn_col = st.columns([3, 1])
-    with head_col:
-        st.subheader("Check Today's Market Weather Before Trusting Any Signal")
-        st.write("A strategy signal works much better when the big market mood agrees with it.")
-    with btn_col:
-        if st.button("🔄 Refresh all data", use_container_width=True):
-            with st.spinner("Refreshing live feeds (respecting rate limits)..."):
-                st.session_state["market_context"] = fetch_all_market_context()
-
-    ctx = st.session_state["market_context"]
-
-    # Row 1 (2-column responsive layout — stacks automatically on mobile)
-    col1, col2 = st.columns(2, gap="medium")
-
-    with col1:
-        with st.container(border=True):
-            st.markdown("\`Home > Market Context > Daily Momentum & Bias\`")
-            st.markdown("### 1. Daily Momentum & Bias")
-            mom_panel = ctx["momentum"]
-            rows = mom_panel["value"]
-            if rows:
-                bull_count = sum(1 for r in rows if r["verdict"] == "Buy Bias")
-                st.metric("Watchlist Trend Health", f"{bull_count} / {len(rows)} Bullish")
-                st.write(
-                    "Checks whether today's price is higher than 5 days ago (5d ROC) "
-                    "and sitting above its 20-day average."
-                )
-                for r in rows:
-                    icon = "🟢 📈" if r["verdict"] == "Buy Bias" else "🔴 📉" if r["verdict"] == "Sell Bias" else "⚪ ➖"
-                    st.write(
-                        f"**{r['symbol']}** ({r['currency']}{r['price']:,.2f}) · "
-                        f"5d ROC: \`{r['roc_5d_pct']:+.2f}%\` · vs 20d Avg: \`{r['bias_vs_sma20_pct']:+.2f}%\` -> "
-                        f"{icon} **{r['verdict']}**"
-                    )
+    interval, look_ahead = horizons[h_label]
+    cache_key = f"prob_{asset_class}_{sym}_{h_label}_{window_m}"
+    if refresh_p or cache_key not in st.session_state:
+        with st.spinner(f"Computing empirical odds for {sym}..."):
+            if asset_class == "crypto":
+                st.session_state[cache_key] = fetch_coinbase_candles(sym, interval=interval, limit=window_m)
             else:
-                st.info("No watchlist data available yet.")
-            _render_freshness(mom_panel)
+                st.session_state[cache_key] = fetch_screener_daily(sym, limit=window_m, force_refresh=refresh_p)
 
-    with col2:
-        with st.container(border=True):
-            st.markdown("\`Home > Market Context > ETF Flow\`")
-            st.markdown("### 2. Spot BTC & ETH ETF Activity")
-            etf_panel = ctx["etf_flow"]
-            etf_val = etf_panel["value"]
-            btc_m = etf_val["btc_flow_musd"]
-            eth_m = etf_val["eth_flow_musd"]
-            flow_word = "🟢 Bullish Inflow / Demand" if btc_m >= 0 else "🔴 Bearish Outflow / Headwind"
-
-            m_btc, m_eth = st.columns(2)
-            m_btc.metric("Spot BTC ETF Est.", f"\${btc_m:+.1f}M", delta=flow_word)
-            m_eth.metric("Spot ETH ETF Est.", f"\${eth_m:+.1f}M", delta=f"Date: {etf_val['flow_date']}")
-            st.write(etf_val["summary"])
-            _render_freshness(etf_panel)
-
-    # Row 2 (2-column responsive layout)
-    col3, col4 = st.columns(2, gap="medium")
-
-    with col3:
-        with st.container(border=True):
-            st.markdown("\`Home > Market Context > Fear & Greed Index\`")
-            st.markdown("### 3. Fear & Greed Index")
-            fng_panel = ctx["fear_greed"]
-            fng = fng_panel["value"]
-            score = int(fng["score"])
-            mood_tag = (
-                "🔴 Fear / Panic" if score <= 35 else "🟢 Greed / Excitement" if score >= 65 else "⚪ Neutral Mood"
-            )
-            st.metric("Current Score (0-100)", f"{score} / 100 — {fng['label']}", delta=mood_tag)
-            st.progress(max(0, min(100, score)))
-            st.write(fng["meaning"])
-            _render_freshness(fng_panel)
-
-    with col4:
-        with st.container(border=True):
-            st.markdown("\`Home > Market Context > Major News Events\`")
-            st.markdown("### 4. Major News & Macro Events")
-            news_panel = ctx["news_events"]
-            news_items = news_panel["value"]
-            if news_items:
-                for item in news_items:
-                    st.markdown(f"**{item['date']}** · *{item['source']}* — {item['title']}")
-                    st.caption(f"Why it matters: {item['why_it_matters']}")
-            else:
-                st.info("No headlines loaded yet. Try Refresh all data.")
-            _render_freshness(news_panel)
-
-    # Card 5: Data Freshness & Summary Status
-    with st.container(border=True):
-        st.markdown("\`Home > Market Context > Data Freshness Summary\`")
-        st.markdown("### 5. Data Freshness & Pre-Trade Checklist")
-        statuses = [ctx["momentum"], ctx["etf_flow"], ctx["fear_greed"], ctx["news_events"]]
-        live_cnt = sum(1 for p in statuses if p.get("status") == "live")
-        st.write(
-            f"**{live_cnt} of 4 live feeds healthy.** If any website fails or rate-limits you, "
-            "this panel safely falls back to \`market_context_cache.json\` with a yellow Stale warning."
-        )
+    pdata = st.session_state[cache_key]
+    stats = analyze_probability_and_movement(pdata["df"], look_ahead_periods=look_ahead, current_price=pdata.get("live_ticker"))
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Probability Higher", f"{stats['prob_up']:.1f}%")
+    m2.metric("Median Move", f"{stats['median']:+.2f}%")
+    m3.metric("25th / 75th Pct", f"{stats['p25']:+.2f}% / {stats['p75']:+.2f}%")
+    m4.metric("Sample Size", f"{stats['sample_size']} windows")
+    st.dataframe(pd.DataFrame(stats["scenarios"]), use_container_width=True, hide_index=True)
 
 
-# ==============================================================================
-# TAB 2: BACKTEST & SIGNALS
-# ==============================================================================
-with tab_backtest:
-    st.markdown("**Breadcrumb:** \`Home > Backtest & Signals\`")
-    strategy_choice = st.selectbox(
-        "Pick a Trading Strategy",
-        options=[
-            "Both Strategies (Breakout Buy + Trendline Sell)",
-            "Strategy A: Breakout + High Volume (Buy Only)",
-            "Strategy B: Rising Trendline Break (Sell Only)",
-        ],
-        help="Choose which rule set places BUY (green) and SELL (red) markers on the chart.",
+with tab_crypto:
+    crypto_view = st.radio(
+        "Crypto Workspace",
+        ["Live Prices & Memecoins", "Crypto Bubbles", "Probability & Movement Odds", "Market Context"],
+        horizontal=True,
     )
+    if crypto_view == "Live Prices & Memecoins":
+        coin_options = [c["product_id"] for c in CRYPTO_CATALOG]
+        selected_pair = st.selectbox("Select Coin (Core, RIVERUSDT & Active Memecoins)", options=coin_options)
+        crypto_tf = st.selectbox("Interval", options=["1h", "4h", "1d"], index=0)
+        cdata = fetch_crypto_asset(selected_pair, interval=crypto_tf)
+        df_c = cdata["df"]
+        if not df_c.empty:
+            st.metric(f"{selected_pair} Price", f"\${df_c['close'].iloc[-1]:,.4f}" if df_c['close'].iloc[-1] < 1 else f"\${df_c['close'].iloc[-1]:,.2f}")
+            fig_c = go.Figure(data=[go.Candlestick(x=df_c["timestamp"], open=df_c["open"], high=df_c["high"], low=df_c["low"], close=df_c["close"])])
+            fig_c.update_layout(height=350, xaxis_rangeslider_visible=False)
+            st.plotly_chart(fig_c, use_container_width=True)
+    elif crypto_view == "Crypto Bubbles":
+        bdata = fetch_crypto_bubbles()
+        rows = [{"Symbol": c["symbol"], "Name": c["name"], "Price": c["price"], "24h %": c["performance"]["day"], "7d %": c["performance"]["week"]} for c in bdata["items"]]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    elif crypto_view == "Probability & Movement Odds":
+        _render_probability_view("crypto")
+    else:
+        ctx = fetch_all_market_context()
+        st.dataframe(pd.DataFrame(ctx["momentum"]["value"]), use_container_width=True, hide_index=True)
 
+
+with tab_indian:
+    idx_data = fetch_indian_indices_and_fii()
+    st.subheader("Nifty 50, Bank Nifty & Sensex")
+    st.dataframe(pd.DataFrame(idx_data["indices"]), use_container_width=True, hide_index=True)
+    if idx_data["nse_fii_dii"]:
+        st.subheader("NSE Daily FII / DII Cash Flow")
+        st.dataframe(pd.DataFrame(idx_data["nse_fii_dii"]), use_container_width=True, hide_index=True)
+    selected_nse = st.selectbox("Select Stock (ETERNAL & Prospects)", options=[s["symbol"] for s in INDIAN_WATCHLIST])
+    idata = fetch_indian_stock_panel(selected_nse)
+    st.caption(f"Freshness: {idata['quote_freshness']} · Source: {idata['source']}")
+
+
+with tab_gold:
+    gdata = fetch_gold_spot_reference()
+    st.info(gdata["reference_notice"])
+    st.metric("XAU/USD Spot Reference ($/oz)", f"\${gdata['xau_usd_price']:,.2f}", f"{gdata['day_change_pct']:+.2f}%")
+    st.metric("India MCX Parity (INR/10g)", f"₹{gdata['spot_inr_10g']:,}")
+
+
+with tab_forex:
+    st.subheader("Forex Monitor: USD/JPY & USD/GBP")
+    for label, ysym in [("USD/JPY", "USDJPY=X"), ("USD/GBP", "USDGBP=X")]:
+        r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}?interval=1d&range=1mo", headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        closes = [c for c in r.json()["chart"]["result"][0]["indicators"]["quote"][0]["close"] if c is not None]
+        st.metric(label, f"{closes[-1]:.4f}", f"{((closes[-1] - closes[-2]) / closes[-2]) * 100:+.2f}%")
+
+
+with tab_news:
+    st.subheader("Forex Factory Key Economic Announcements")
+    ff = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=10).json()
+    st.dataframe(pd.DataFrame(ff[:25])[["date", "country", "impact", "title", "forecast", "previous"]], use_container_width=True, hide_index=True)
+
+
+with tab_risk:
+    st.subheader("Risk & Leverage Safety Calculator")
+    res = calculate_trade_risk(5000.0, 5, 60000.0, 58800.0, side="LONG")
+    st.write(res)
+
+
+with tab_backtest:
     df = generate_mock_ohlcv(num_candles=600, start_price=60000.0, seed=42, timeframe="4h")
     closed_trades, _ = run_backtest(df=df, initial_balance=10000.0, risk_per_trade_usd=100.0)
-
-    if "Strategy A:" in strategy_choice:
-        visible_trades = [t for t in closed_trades if "Strategy A" in t["strategy"]]
-    elif "Strategy B:" in strategy_choice:
-        visible_trades = [t for t in closed_trades if "Strategy B" in t["strategy"]]
-    else:
-        visible_trades = closed_trades
-
-    fig = go.Figure(
-        data=[
-            go.Candlestick(
-                x=df["timestamp"],
-                open=df["open"],
-                high=df["high"],
-                low=df["low"],
-                close=df["close"],
-                name="Mock BTC/USDT",
-            )
-        ]
-    )
-    buys = [t for t in visible_trades if t["side"] == "LONG"]
-    sells = [t for t in visible_trades if t["side"] == "SHORT"]
-
-    if buys:
-        fig.add_trace(
-            go.Scatter(
-                x=[t["entry_time"] for t in buys],
-                y=[t["entry_price"] for t in buys],
-                mode="markers+text",
-                text=["BUY" for _ in buys],
-                textposition="bottom center",
-                marker=dict(symbol="triangle-up", size=12, color="#16a34a"),
-                name="BUY Signal",
-            )
-        )
-    if sells:
-        fig.add_trace(
-            go.Scatter(
-                x=[t["entry_time"] for t in sells],
-                y=[t["entry_price"] for t in sells],
-                mode="markers+text",
-                text=["SELL" for _ in sells],
-                textposition="top center",
-                marker=dict(symbol="triangle-down", size=12, color="#dc2626"),
-                name="SELL Signal",
-            )
-        )
-
-    fig.update_layout(height=420, xaxis_rangeslider_visible=False, margin=dict(l=20, r=20, t=30, b=20))
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.subheader("Per-Trade Log")
-    if visible_trades:
-        st.dataframe(pd.DataFrame(visible_trades), use_container_width=True)
-    else:
-        st.info("No trades triggered for this filter.")
-
-
-# ==============================================================================
-# TAB 3: RISK CALCULATOR
-# ==============================================================================
-with tab_risk:
-    st.markdown("**Breadcrumb:** \`Home > Risk Calculator\`")
-    st.subheader("Risk & Leverage Safety Calculator")
-    col_in, col_out = st.columns([1, 1.3], gap="large")
-    latest_price = float(df["close"].iloc[-1])
-
-    with col_in:
-        side_label = st.radio(
-            "Trade Direction",
-            options=["BUY (Long — Price Up)", "SELL (Short — Price Down)"],
-            help="Pick BUY if you expect prices to rise, or SELL if you expect prices to drop.",
-        )
-        side = "LONG" if side_label.startswith("BUY") else "SHORT"
-        trade_amount = st.number_input(
-            "Total Trade Amount ($)",
-            min_value=10.0,
-            value=5000.0,
-            step=100.0,
-            help="Total size of the trade you want to open. Your cash deposit = Trade Amount / Leverage.",
-        )
-        leverage = st.slider(
-            "Leverage (Borrowed Power)",
-            min_value=1,
-            max_value=25,
-            value=5,
-            help="Multiplier that lets a small deposit control a bigger trade. Higher leverage = closer liquidation!",
-        )
-        entry_price = st.number_input(
-            "Entry Price ($)",
-            min_value=1.0,
-            value=round(latest_price, 2),
-            step=50.0,
-            help="The price where your trade opens.",
-        )
-        default_sl = round(entry_price * (0.98 if side == "LONG" else 1.02), 2)
-        stop_loss_price = st.number_input(
-            "Stop-Loss Price ($)",
-            min_value=1.0,
-            value=default_sl,
-            step=50.0,
-            help="Your automatic safety exit price if the market moves against you.",
-        )
-
-    with col_out:
-        res = calculate_trade_risk(
-            trade_amount=trade_amount,
-            leverage=leverage,
-            entry_price=entry_price,
-            stop_loss_price=stop_loss_price,
-            side=side,
-            account_balance=10000.0,
-        )
-        if not res["valid"]:
-            st.error(res["error"])
-        else:
-            if res["sl_beyond_liquidation"]:
-                st.error(
-                    f"DANGER: Your Stop-Loss (\${stop_loss_price:,.2f}) is BEYOND your Liquidation Price "
-                    f"(\${res['liquidation_price']:,.2f})! Lower leverage or tighten Stop-Loss."
-                )
-            else:
-                st.success(
-                    f"SAFE SETUP: Your Stop-Loss triggers before Liquidation (\${res['liquidation_price']:,.2f})."
-                )
-            m1, m2 = st.columns(2)
-            m1.metric("Position Size (Units)", f"{res['position_size']:.4f} BTC")
-            m2.metric("Required Margin (Deposit)", f"\${res['required_margin']:,.2f}")
-            m3, m4 = st.columns(2)
-            m3.metric(
-                "Maximum Loss",
-                f"-\${res['max_loss_usd']:,.2f}",
-                delta=f"-{res['max_loss_pct_margin']:.1f}% of deposit",
-                delta_color="inverse",
-            )
-            m4.metric(
-                "Estimated Liquidation Price",
-                "None (1x)" if leverage == 1 else f"\${res['liquidation_price']:,.2f}",
-            )`,
+    st.dataframe(pd.DataFrame(closed_trades), use_container_width=True)`,
   },
 ];

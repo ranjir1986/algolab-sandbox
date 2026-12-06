@@ -23,6 +23,7 @@ interface MarketContextPanelProps {
   loading: boolean;
   onRefresh: () => void;
   onGoToBacktest: () => void;
+  assetFocus?: 'all' | 'crypto' | 'indian';
 }
 
 function Breadcrumb({ items }: { items: string[] }) {
@@ -102,8 +103,15 @@ export function MarketContextPanel({
   loading,
   onRefresh,
   onGoToBacktest,
+  assetFocus = 'all',
 }: MarketContextPanelProps) {
-  const momentumItems = bundle?.momentum.value ?? [];
+  const allMomentumItems = bundle?.momentum.value ?? [];
+  const momentumItems =
+    assetFocus === 'crypto'
+      ? allMomentumItems.filter((i) => i.symbol.includes('BTC') || i.symbol.includes('ETH'))
+      : assetFocus === 'indian'
+        ? allMomentumItems.filter((i) => i.symbol.includes('NIFTY') || i.currency === '₹')
+        : allMomentumItems;
   const bullishCount = momentumItems.filter((i) => i.verdict === 'Buy Bias').length;
   const bearishCount = momentumItems.filter((i) => i.verdict === 'Sell Bias').length;
   const overallMomentumLabel =
@@ -130,22 +138,35 @@ export function MarketContextPanel({
   const newsItems = bundle?.newsEvents.value ?? [];
 
   const livePanelCount = bundle
-    ? [bundle.momentum, bundle.etfFlow, bundle.fearGreed, bundle.newsEvents].filter(
-        (p) => p.status === 'live',
-      ).length
+    ? (assetFocus === 'indian'
+        ? [bundle.momentum, bundle.newsEvents]
+        : [bundle.momentum, bundle.etfFlow, bundle.fearGreed, bundle.newsEvents]
+      ).filter((p) => p.status === 'live').length
     : 0;
+  const totalPanelCount = assetFocus === 'indian' ? 2 : 4;
+
+  const rootBreadcrumb =
+    assetFocus === 'crypto'
+      ? ['Home', 'Crypto', 'Market Context']
+      : assetFocus === 'indian'
+        ? ['Home', 'Indian Stocks', 'Market Context']
+        : ['Home', 'Market Context'];
 
   return (
     <div className="space-y-6">
       {/* Top Breadcrumb + Header + Single Refresh Button */}
       <section className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1.5">
-          <Breadcrumb items={['Home', 'Market Context']} />
+          <Breadcrumb items={rootBreadcrumb} />
           <h1 className="text-2xl md:text-3xl font-bold text-slate-900 tracking-tight text-balance">
-            Market Context: Check the Weather Before You Trade
+            {assetFocus === 'indian'
+              ? 'Indian Market Context: Nifty Trend & Macro News'
+              : 'Crypto Market Context: Check the Weather Before You Trade'}
           </h1>
           <p className="text-sm text-slate-600 max-w-3xl">
-            Step 1 for beginners: check trend momentum, spot ETF demand, crowd fear/greed, and major news events before trusting any Buy or Sell signal.
+            {assetFocus === 'indian'
+              ? 'Check Nifty 50 5-day momentum vs its 20-day moving average and global central-bank headlines that sway FII flows.'
+              : 'Step 1 for beginners: check trend momentum, spot BTC/ETH ETF demand, crowd fear/greed, and major macro news before trusting any Buy or Sell signal.'}
           </p>
         </div>
 
@@ -270,9 +291,11 @@ export function MarketContextPanel({
           {bundle && <FreshnessFooter envelope={bundle.momentum} />}
         </article>
 
-        {/* Card 2: Spot ETF Flow */}
-        <article className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3">
-          <Breadcrumb items={['Home', 'Market Context', 'ETF Flow']} />
+        {assetFocus !== 'indian' && (
+          <>
+            {/* Card 2: Spot ETF Flow */}
+            <article className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3">
+              <Breadcrumb items={['Home', 'Crypto', 'ETF Flow']} />
 
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -422,10 +445,12 @@ export function MarketContextPanel({
 
           {bundle && <FreshnessFooter envelope={bundle.fearGreed} />}
         </article>
+          </>
+        )}
 
         {/* Card 4: Major News Events */}
         <article className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3">
-          <Breadcrumb items={['Home', 'Market Context', 'Major News Events']} />
+          <Breadcrumb items={[...rootBreadcrumb, 'Major News Events']} />
 
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -475,7 +500,7 @@ export function MarketContextPanel({
 
         {/* Card 5: Data Freshness & Beginner Pre-Trade Checklist (spans full width on md+ for balanced 2-col bottom row) */}
         <article className="md:col-span-2 bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3">
-          <Breadcrumb items={['Home', 'Market Context', 'Data Freshness & Pre-Trade Checklist']} />
+          <Breadcrumb items={[...rootBreadcrumb, 'Data Freshness & Pre-Trade Checklist']} />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -483,10 +508,10 @@ export function MarketContextPanel({
                 Data Freshness &amp; How to Combine Context With Strategy Signals
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                {livePanelCount} of 4 live feeds connected cleanly · Cached fallback protects the app if any feed rate-limits
+                {livePanelCount} of {totalPanelCount} live feeds connected cleanly · Cached fallback protects the app if any feed rate-limits
               </p>
             </div>
-            {livePanelCount === 4 ? (
+            {livePanelCount === totalPanelCount ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-semibold">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 All Context Feeds Live
@@ -494,20 +519,24 @@ export function MarketContextPanel({
             ) : (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-50 text-amber-900 border border-amber-200 text-xs font-semibold">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Partial Cache Mode ({livePanelCount}/4 Live)
+                Partial Cache Mode ({livePanelCount}/{totalPanelCount} Live)
               </span>
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className={`grid grid-cols-1 sm:grid-cols-2 ${assetFocus === 'indian' ? 'lg:grid-cols-2' : 'lg:grid-cols-4'} gap-3 text-xs`}>
             {bundle &&
-              (
-                [
-                  ['Daily Momentum', bundle.momentum],
-                  ['Spot ETF Activity', bundle.etfFlow],
-                  ['Fear & Greed', bundle.fearGreed],
-                  ['News Events', bundle.newsEvents],
-                ] as const
+              (assetFocus === 'indian'
+                ? ([
+                    ['Daily Momentum (Nifty)', bundle.momentum],
+                    ['Macro & Fed Events', bundle.newsEvents],
+                  ] as const)
+                : ([
+                    ['Daily Momentum', bundle.momentum],
+                    ['Spot ETF Activity', bundle.etfFlow],
+                    ['Fear & Greed', bundle.fearGreed],
+                    ['News Events', bundle.newsEvents],
+                  ] as const)
               ).map(([title, env]) => (
                 <div
                   key={title}

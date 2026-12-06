@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
+  Code2,
   Download,
   Pause,
   Play,
@@ -9,6 +10,7 @@ import {
   RotateCcw,
   SkipForward,
   FastForward,
+  X,
 } from 'lucide-react';
 import {
   getCandleCountForSpan,
@@ -32,18 +34,31 @@ import {
   MarketContextBundle,
 } from './engine/marketContextFeed';
 import { CandlestickChart } from './components/CandlestickChart';
+import { CryptoBubblesPanel } from './components/CryptoBubblesPanel';
+import { CryptoTab } from './components/CryptoTab';
 import { EquityChart } from './components/EquityChart';
+import { ForexTab } from './components/ForexTab';
+import { GoldTab } from './components/GoldTab';
+import { IndianStocksTab } from './components/IndianStocksTab';
 import { MarketContextPanel } from './components/MarketContextPanel';
+import { NewsTrendsTab } from './components/NewsTrendsTab';
+import { ProbabilityPanel } from './components/ProbabilityPanel';
 import { PythonCodeViewer } from './components/PythonCodeViewer';
 import { RiskCalculator } from './components/RiskCalculator';
 
-type TopTabId = 'context' | 'backtest' | 'risk' | 'python';
+type TopTabId = 'crypto' | 'indian' | 'gold' | 'forex' | 'news' | 'risk' | 'backtest';
+type CryptoSubView = 'prices' | 'bubbles' | 'probability' | 'context';
+type IndianSubView = 'watchlist' | 'probability' | 'context';
+type ForexSubView = 'monitor' | 'probability';
 
-const TOP_TABS: Array<{ id: TopTabId; label: string; hint: string }> = [
-  { id: 'context', label: '1. Market Context', hint: 'Check weather first' },
-  { id: 'backtest', label: '2. Backtest & Signals', hint: 'Chart & trade log' },
-  { id: 'risk', label: '3. Risk Calculator', hint: 'Position & liquidation' },
-  { id: 'python', label: '4. Python & Streamlit', hint: 'Local VS Code files' },
+const TOP_TABS: Array<{ id: TopTabId; label: string }> = [
+  { id: 'crypto', label: 'Crypto' },
+  { id: 'indian', label: 'Indian Stocks' },
+  { id: 'gold', label: 'Gold' },
+  { id: 'forex', label: 'Forex' },
+  { id: 'news', label: 'News & Trends' },
+  { id: 'risk', label: 'Risk Calculator' },
+  { id: 'backtest', label: 'Backtest & Signals' },
 ];
 
 const MARKET_ORDER: MarketId[] = ['indian', 'gold', 'crypto'];
@@ -88,10 +103,14 @@ export default function App() {
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
   const [strategyFilter, setStrategyFilter] = useState<'ALL' | 'A' | 'B'>('ALL');
 
-  const [activeTab, setActiveTab] = useState<TopTabId>('context');
+  const [activeTab, setActiveTab] = useState<TopTabId>('crypto');
+  const [cryptoSubView, setCryptoSubView] = useState<CryptoSubView>('prices');
+  const [indianSubView, setIndianSubView] = useState<IndianSubView>('watchlist');
+  const [forexSubView, setForexSubView] = useState<ForexSubView>('monitor');
+  const [showPythonModal, setShowPythonModal] = useState<boolean>(false);
 
-  const [contextBundle, setContextBundle] = useState<MarketContextBundle | null>(null);
-  const [contextLoading, setContextLoading] = useState<boolean>(true);
+  const [marketContext, setMarketContext] = useState<MarketContextBundle | null>(null);
+  const [contextLoading, setContextLoading] = useState<boolean>(false);
 
   const [dataSource, setDataSource] = useState<'mock' | 'live'>('mock');
   const [liveFeed, setLiveFeed] = useState<LiveFeedResult | null>(null);
@@ -104,13 +123,12 @@ export default function App() {
     setContextLoading(true);
     try {
       const bundle = await fetchMarketContext();
-      setContextBundle(bundle);
+      setMarketContext(bundle);
     } finally {
       setContextLoading(false);
     }
   }, []);
 
-  // Fetch Market Context once on page load (no automatic rapid polling to respect rate limits)
   useEffect(() => {
     void loadMarketContext();
   }, [loadMarketContext]);
@@ -301,29 +319,41 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
-      {/* 3-Zone Top Bar Contract */}
+      {/* 3-Zone Top Bar Contract (Brand — 5 Asset-Class-First Tabs — 1 Action) */}
       <header className="bg-white border-b border-slate-200">
         <div className="max-w-[1400px] mx-auto px-6 py-4 flex items-center justify-between gap-8">
           <button
             type="button"
-            onClick={() => setActiveTab('context')}
+            onClick={() => {
+              setShowPythonModal(false);
+              setActiveTab('crypto');
+            }}
             className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
             AlgoLab Sandbox
           </button>
 
-          <nav className="hidden md:flex items-center gap-2 text-sm font-medium">
+          <nav
+            role="tablist"
+            aria-label="Primary Asset-Class Navigation"
+            className="hidden lg:flex items-center gap-5 text-sm font-medium"
+          >
             {TOP_TABS.map((tab) => {
-              const active = activeTab === tab.id;
+              const active = !showPythonModal && activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  role="tab"
+                  aria-selected={active}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  onClick={() => {
+                    setShowPythonModal(false);
+                    setActiveTab(tab.id);
+                  }}
+                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                      ? 'border-sky-700 text-slate-900 font-semibold'
+                      : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
                   }`}
                 >
                   {tab.label}
@@ -335,11 +365,11 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={handleDownloadCsv}
+              onClick={() => setShowPythonModal((prev) => !prev)}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
-              <Download className="w-3.5 h-3.5" />
-              Export CSV
+              {showPythonModal ? <X className="w-3.5 h-3.5" /> : <Code2 className="w-3.5 h-3.5" />}
+              {showPythonModal ? 'Close Python Files' : 'Python Files'}
             </button>
           </div>
         </div>
@@ -355,37 +385,29 @@ export default function App() {
         </div>
       </div>
 
-      {/* Top-Level Tab Bar (Mobile & Desktop) */}
-      <div className="bg-white border-b border-slate-200">
-        <div className="max-w-[1400px] mx-auto px-6 py-2.5">
-          <div
-            role="tablist"
-            aria-label="Dashboard Sections"
-            className="grid grid-cols-2 md:flex md:flex-wrap items-center gap-2"
-          >
+      {/* Mobile / Tablet Compact Tab Bar (hidden on lg desktop where header nav shows) */}
+      <div className="lg:hidden bg-white border-b border-slate-200">
+        <div className="max-w-[1400px] mx-auto px-4 py-2 overflow-x-auto">
+          <div role="tablist" aria-label="Dashboard Sections" className="flex items-center gap-2">
             {TOP_TABS.map((tab) => {
-              const active = activeTab === tab.id;
+              const active = !showPythonModal && activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
                   role="tab"
                   aria-selected={active}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center justify-between md:justify-start gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                  onClick={() => {
+                    setShowPythonModal(false);
+                    setActiveTab(tab.id);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-sky-700 text-white border-sky-700'
                       : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
-                  <span>{tab.label}</span>
-                  <span
-                    className={`hidden sm:inline text-[11px] font-normal ${
-                      active ? 'text-sky-100' : 'text-slate-500'
-                    }`}
-                  >
-                    · {tab.hint}
-                  </span>
+                  {tab.label}
                 </button>
               );
             })}
@@ -394,25 +416,187 @@ export default function App() {
       </div>
 
       <main className="max-w-[1400px] mx-auto px-6 py-6 space-y-6">
-        {activeTab === 'context' && (
-          <MarketContextPanel
-            bundle={contextBundle}
-            loading={contextLoading}
-            onRefresh={() => void loadMarketContext()}
-            onGoToBacktest={() => setActiveTab('backtest')}
-          />
-        )}
+        {showPythonModal ? (
+          <div className="space-y-4">
+            <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+              <span>Home</span>
+              <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              <span className="text-slate-900 font-semibold">Python &amp; Streamlit Source Files</span>
+            </nav>
+            <PythonCodeViewer
+              market={activePreset}
+              timeframe={params.timeframe}
+              historySpan={params.historySpan}
+            />
+          </div>
+        ) : (
+          <>
+            {activeTab === 'crypto' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-2">
+                  <div role="tablist" aria-label="Crypto Workspace Views" className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['prices', 'Live Prices & Memecoins'],
+                        ['bubbles', 'Crypto Bubbles'],
+                        ['probability', 'Probability & Movement Odds'],
+                        ['context', 'Market Context (ETF, Sentiment & Macro)'],
+                      ] as const
+                    ).map(([viewId, label]) => {
+                      const active = cryptoSubView === viewId;
+                      return (
+                        <button
+                          key={viewId}
+                          role="tab"
+                          aria-selected={active}
+                          type="button"
+                          onClick={() => setCryptoSubView(viewId)}
+                          className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-sky-700 text-white shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-xs text-slate-500 px-2">
+                    Coinbase + MEXC RIVERUSDT · CryptoBubbles · Empirical odds
+                  </span>
+                </div>
 
-        {activeTab === 'backtest' && (
-          <div className="space-y-6">
+                {cryptoSubView === 'prices' && <CryptoTab />}
+                {cryptoSubView === 'bubbles' && <CryptoBubblesPanel />}
+                {cryptoSubView === 'probability' && <ProbabilityPanel assetClassFilter="crypto" />}
+                {cryptoSubView === 'context' && (
+                  <MarketContextPanel
+                    bundle={marketContext}
+                    loading={contextLoading}
+                    assetFocus="crypto"
+                    onRefresh={() => void loadMarketContext()}
+                    onGoToBacktest={() => {
+                      handleSelectMarket('crypto');
+                      setActiveTab('backtest');
+                    }}
+                  />
+                )}
+              </div>
+            )}
+
+            {activeTab === 'indian' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-2">
+                  <div role="tablist" aria-label="Indian Stocks Workspace Views" className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['watchlist', 'Indices, FII Flows & Smart Money'],
+                        ['probability', 'Probability & Movement Odds (Daily EOD)'],
+                        ['context', 'Market Context (Nifty Trend & Macro)'],
+                      ] as const
+                    ).map(([viewId, label]) => {
+                      const active = indianSubView === viewId;
+                      return (
+                        <button
+                          key={viewId}
+                          role="tab"
+                          aria-selected={active}
+                          type="button"
+                          onClick={() => setIndianSubView(viewId)}
+                          className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-sky-700 text-white shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-xs text-slate-500 px-2">
+                    Nifty / Bank Nifty / Sensex · FII Inflow/Outflow · Smart Money
+                  </span>
+                </div>
+
+                {indianSubView === 'watchlist' && <IndianStocksTab />}
+                {indianSubView === 'probability' && <ProbabilityPanel assetClassFilter="indian_stock" />}
+                {indianSubView === 'context' && (
+                  <MarketContextPanel
+                    bundle={marketContext}
+                    loading={contextLoading}
+                    assetFocus="indian"
+                    onRefresh={() => void loadMarketContext()}
+                    onGoToBacktest={() => {
+                      handleSelectMarket('indian');
+                      setActiveTab('backtest');
+                    }}
+                  />
+                )}
+              </div>
+            )}
+
+            {activeTab === 'gold' && (
+              <GoldTab
+                goldMomentum={
+                  marketContext?.momentum.value.find((m) => m.symbol === 'GC=F') ?? null
+                }
+                momentumMeta={marketContext?.momentum ?? null}
+              />
+            )}
+
+            {activeTab === 'forex' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-2">
+                  <div role="tablist" aria-label="Forex Workspace Views" className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['monitor', 'USD/JPY & USD/GBP Monitor'],
+                        ['probability', 'Probability & Movement Odds'],
+                      ] as const
+                    ).map(([viewId, label]) => {
+                      const active = forexSubView === viewId;
+                      return (
+                        <button
+                          key={viewId}
+                          role="tab"
+                          aria-selected={active}
+                          type="button"
+                          onClick={() => setForexSubView(viewId)}
+                          className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-sky-700 text-white shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-xs text-slate-500 px-2">
+                    USD/JPY &amp; USD/GBP live rates · Trending Forex news &amp; bias
+                  </span>
+                </div>
+
+                {forexSubView === 'monitor' && <ForexTab />}
+                {forexSubView === 'probability' && <ProbabilityPanel assetClassFilter="forex" />}
+              </div>
+            )}
+
+            {activeTab === 'news' && <NewsTrendsTab />}
+
+            {activeTab === 'backtest' && (
+              <div className="space-y-6">
         {/* Intro Strip + 3 Market Tabs + Data Source Toggle */}
         <section id="simulator" className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
-              <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500 mb-1.5">
+              <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs font-medium text-slate-500 mb-1.5">
                 <span>Home</span>
-                <ChevronRight className="w-3 h-3 text-slate-400" />
-                <span className="text-slate-800 font-semibold">Backtest &amp; Signals</span>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                <span className="text-slate-900 font-semibold">Backtest &amp; Signals</span>
               </nav>
               <p className="text-xs font-medium text-slate-500">
                 {dataSource === 'live' && liveFeed
@@ -420,17 +604,27 @@ export default function App() {
                   : `Local Mock Sandbox · ${activePreset.exchangeNote} · Fixed 1:2 Risk-Reward`}
               </p>
               <h1 className="text-2xl md:text-3xl font-bold text-slate-900 tracking-tight mt-1 text-balance">
-                Test Breakout &amp; Trendline Strategies Across 3 Markets
+                Backtest &amp; Strategy Signals
               </h1>
             </div>
-            <p className="text-xs text-slate-500 font-mono tabular-nums">
-              {backtest.candles.length > 1
-                ? `${backtest.candles[0].timestamp.slice(0, 10)} → ${backtest.candles[backtest.candles.length - 1].timestamp.slice(0, 10)} · `
-                : ''}
-              {Math.min(cursorIndex + 1, totalCandles).toLocaleString()} / {totalCandles.toLocaleString()} bars ·{' '}
-              {TIMEFRAME_CONFIG[params.timeframe].label}
-              {dataSource === 'mock' ? ` · Seed ${params.seed}` : ' · Live Feed'}
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                {backtest.candles.length > 1
+                  ? `${backtest.candles[0].timestamp.slice(0, 10)} → ${backtest.candles[backtest.candles.length - 1].timestamp.slice(0, 10)} · `
+                  : ''}
+                {Math.min(cursorIndex + 1, totalCandles).toLocaleString()} / {totalCandles.toLocaleString()} bars ·{' '}
+                {TIMEFRAME_CONFIG[params.timeframe].label}
+                {dataSource === 'mock' ? ` · Seed ${params.seed}` : ' · Live Feed'}
+              </p>
+              <button
+                type="button"
+                onClick={handleDownloadCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export CSV
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1118,12 +1312,12 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'risk' && (
+        {!showPythonModal && activeTab === 'risk' && (
           <div className="space-y-6">
-            <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+            <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
               <span>Home</span>
-              <ChevronRight className="w-3 h-3 text-slate-400" />
-              <span className="text-slate-800 font-semibold">Risk Calculator</span>
+              <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              <span className="text-slate-900 font-semibold">Risk Calculator</span>
             </nav>
 
             <RiskCalculator
@@ -1194,20 +1388,7 @@ export default function App() {
             </section>
           </div>
         )}
-
-        {activeTab === 'python' && (
-          <div className="space-y-4">
-            <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
-              <span>Home</span>
-              <ChevronRight className="w-3 h-3 text-slate-400" />
-              <span className="text-slate-800 font-semibold">Python &amp; Streamlit Files</span>
-            </nav>
-            <PythonCodeViewer
-              market={activePreset}
-              timeframe={params.timeframe}
-              historySpan={params.historySpan}
-            />
-          </div>
+          </>
         )}
       </main>
     </div>
